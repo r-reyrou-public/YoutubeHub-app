@@ -1,0 +1,10 @@
+pub mod app;
+pub mod category_editor;
+pub mod connect;
+pub mod mylists;
+pub mod playback;
+pub mod player_overlay;
+pub mod sidepane;
+pub mod theme;
+pub mod thumbnails;
+pub mod views;

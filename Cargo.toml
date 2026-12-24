@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/youtube-browser",
+    "crates/youtube-auth-helper",
+    "crates/playlist-core",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
