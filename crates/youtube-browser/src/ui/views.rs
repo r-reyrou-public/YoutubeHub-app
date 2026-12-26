@@ -813,6 +813,7 @@ pub fn render_watch_page(
                     if let Some(d) = details {
                         render_watch_metadata(
                             ui,
+                            thumbs,
                             d,
                             watch_later_ids.contains(&d.video_id),
                             description_expanded,
@@ -1094,6 +1095,7 @@ pub fn render_volume_slider(ui: &mut Ui, width: f32, volume: &mut f64, muted: bo
 #[allow(clippy::too_many_arguments)]
 fn render_watch_metadata(
     ui: &mut Ui,
+    thumbs: &mut ThumbnailCache,
     d: &WatchDetails,
     in_watch_later: bool,
     description_expanded: &mut bool,
@@ -1112,10 +1114,9 @@ fn render_watch_metadata(
     ui.add_space(6.0);
 
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .button(RichText::new(&d.channel).strong())
-            .on_hover_text("チャンネルを開く")
-            .clicked()
+        let icon = thumbs.avatar(ui, &d.channel_avatar_url, 36.0);
+        let name = ui.button(RichText::new(&d.channel).strong());
+        if (icon | name).on_hover_text("チャンネルを開く").clicked()
             && !d.channel_id.is_empty()
         {
             actions.push(UiAction::NavigateCurrent(NavTarget::Channel {

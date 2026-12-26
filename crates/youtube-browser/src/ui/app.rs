@@ -302,6 +302,8 @@ pub struct YoutubeBrowserApp {
     refresh_in_progress: bool,
     /// ログイン・ログアウトのたびに増やし、古い更新の結果を捨てる。
     auth_epoch: u64,
+    /// 操作が終わったら保存する設定がある。
+    settings_dirty: bool,
 }
 
 impl YoutubeBrowserApp {
@@ -448,9 +450,10 @@ impl YoutubeBrowserApp {
             progress_saving: Arc::new(AtomicBool::new(false)),
             sleep_inhibitor: SleepInhibitor::new(),
             login_in_progress: false,
-            keep_alive: KeepAlive::default(),
+            keep_alive: KeepAlive::after_startup(Instant::now()),
             refresh_in_progress: false,
             auth_epoch: 0,
+            settings_dirty: false,
         };
 
         app.load_tab_target(0, start_target, false);
@@ -2360,7 +2363,8 @@ impl YoutubeBrowserApp {
             UiAction::PlayerSetVolume(v) => {
                 self.player.set_volume(v);
                 self.settings.default_volume = (v / 100.0) as f32;
-                self.persist_settings();
+                // つまみを動かしている間は書かず、離してから保存する。
+                self.settings_dirty = true;
             }
             UiAction::PlayerToggleMute => {
                 self.settings.muted = !self.player_status.muted;
@@ -3328,7 +3332,8 @@ impl YoutubeBrowserApp {
                     let needle = self.sidebar_channel_filter.trim().to_lowercase();
                     let mut open_cat_editor: Option<(String, String, String)> = None;
 
-                    let render_ch_row =
+                    let thumbs = &mut self.thumbs;
+                    let mut render_ch_row =
                         |ui: &mut egui::Ui,
                          ch: &ChannelSummary,
                          actions: &mut Vec<UiAction>,
@@ -3338,14 +3343,16 @@ impl YoutubeBrowserApp {
                                 if ui.small_button(pin_icon).clicked() {
                                     actions.push(UiAction::ToggleChannelPin(ch.channel_id.clone()));
                                 }
+                                let icon = thumbs.avatar(ui, &ch.avatar_url, 20.0);
                                 let prefix = if ch.is_live { "🔴 " } else { "" };
-                                let resp = ui.add(
+                                let label = ui.add(
                                     egui::Label::new(
                                         RichText::new(format!("{prefix}{}", ch.title)).size(12.5),
                                     )
                                     .truncate()
                                     .sense(Sense::click()),
                                 );
+                                let resp = icon | label;
                                 let target = NavTarget::Channel {
                                     channel_id: ch.channel_id.clone(),
                                     title: ch.title.clone(),
@@ -4063,6 +4070,7 @@ impl YoutubeBrowserApp {
                             TabPage::Channel {
                                 channel_id,
                                 title,
+                                avatar_url,
                                 subscriber_text,
                                 is_subscribed,
                                 subscribe_params,
@@ -4075,8 +4083,19 @@ impl YoutubeBrowserApp {
                                 continuation,
                                 ..
                             } => {
+                                // ページから取れなかったときは、登録一覧の画像を使う
+                                let icon_url = if avatar_url.is_empty() {
+                                    self.subscribed_channels
+                                        .iter()
+                                        .find(|c| c.channel_id == *channel_id)
+                                        .map_or("", |c| c.avatar_url.as_str())
+                                } else {
+                                    avatar_url.as_str()
+                                };
                                 render_channel_header(
                                     ui,
+                                    &mut self.thumbs,
+                                    icon_url,
                                     channel_id,
                                     title,
                                     subscriber_text,
@@ -4780,6 +4799,7 @@ impl YoutubeBrowserApp {
 
     fn show_category_editor(&mut self, ctx: &egui::Context) {
         let changes = self.category_editor.show(
+            &mut self.thumbs,
             ctx,
             &self.subscribed_channels,
             self.ai_categorize_in_progress,
@@ -4842,18 +4862,7 @@ fn render_search_channel_card(
         .inner_margin(8.0)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(48.0, 48.0), Sense::click());
-                if let Some(tex) = thumbs.get_or_request(&ch.avatar_url) {
-                    ui.painter().image(
-                        tex.id(),
-                        rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                } else {
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::same(24), Color32::from_rgb(40, 40, 40));
-                }
+                let resp = thumbs.avatar(ui, &ch.avatar_url, 48.0);
                 if resp.clicked() {
                     actions.push(UiAction::NavigateCurrent(NavTarget::Channel {
                         channel_id: ch.channel_id.clone(),
@@ -4914,6 +4923,8 @@ fn collect_playlist_videos(
 
 fn render_channel_header(
     ui: &mut egui::Ui,
+    thumbs: &mut ThumbnailCache,
+    avatar_url: &str,
     channel_id: &str,
     title: &str,
     subscriber_text: &str,
@@ -4931,6 +4942,7 @@ fn render_channel_header(
         .inner_margin(12.0)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                thumbs.avatar(ui, avatar_url, 56.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(title).size(20.0).strong());
@@ -5141,11 +5153,18 @@ impl eframe::App for YoutubeBrowserApp {
             self.apply_action(a, &ctx);
         }
         self.start_shown_tab();
+        if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings_dirty = false;
+            self.persist_settings();
+        }
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.sleep_inhibitor.set_active(false);
         self.mylists.save_on_exit();
+        if self.settings_dirty {
+            self.persist_settings();
+        }
         if let Some(vid) = &self.active_video_id {
             if !self.incognito_session
                 && position_is_current(self.resolved_stream.is_some(), self.stream_loading)

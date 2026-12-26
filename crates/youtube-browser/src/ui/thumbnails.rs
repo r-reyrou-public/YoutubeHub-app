@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
-const MAX_CACHED_TEXTURES: usize = 800;
+// 1枚が最大 0.7MB ほど。画面に同時に出るのは100枚に満たない
+const MAX_CACHED_TEXTURES: usize = 300;
 const MAX_FAILED_CACHE: usize = 512;
 const FAILED_RETRY_TTL: Duration = Duration::from_secs(60);
 const WORKER_THREADS: usize = 4;
@@ -134,6 +135,21 @@ impl ThumbnailCache {
                 break;
             }
         }
+    }
+
+    /// チャンネルのアイコンを丸く描く。見えている分だけ読み込み、届くまでは灰色の丸。
+    pub fn avatar(&mut self, ui: &mut egui::Ui, url: &str, size: f32) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click());
+        let visible = ui.is_rect_visible(rect);
+        if let Some(tex) = self.get_or_request_visible(url, visible) {
+            egui::Image::from_texture((tex.id(), rect.size()))
+                .corner_radius(size / 2.0)
+                .paint_at(ui, rect);
+        } else if visible {
+            ui.painter()
+                .circle_filled(rect.center(), size / 2.0, ui.visuals().widgets.inactive.bg_fill);
+        }
+        resp
     }
 
     pub fn get_or_request(&mut self, url: &str) -> Option<&TextureHandle> {

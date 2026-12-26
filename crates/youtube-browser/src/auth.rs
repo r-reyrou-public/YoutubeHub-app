@@ -195,8 +195,11 @@ pub fn clear_session(data_dir: &Path) -> bool {
 pub struct KeepAlive {
     last: Option<Instant>,
     logged_out: bool,
+    /// この時刻までは、定期の更新を始めない。
+    not_before: Option<Instant>,
 }
 
+const STARTUP_DELAY: Duration = Duration::from_secs(45);
 const REFRESH_EVERY: Duration = Duration::from_secs(20 * 60);
 /// YouTube に未ログインと言われたときは、早めに直す（繰り返しは避ける）。
 const REFRESH_WHEN_REJECTED: Duration = Duration::from_secs(5 * 60);
@@ -204,7 +207,12 @@ const REFRESH_WHEN_REJECTED: Duration = Duration::from_secs(5 * 60);
 impl KeepAlive {
     /// ログインした直後。次の更新は一定時間後でよい。
     pub fn just_logged_in(now: Instant) -> Self {
-        Self { last: Some(now), logged_out: false }
+        Self { last: Some(now), ..Self::default() }
+    }
+
+    /// 起動した直後。画面を出さないブラウザは重いので、最初の更新は少し待つ。
+    pub fn after_startup(now: Instant) -> Self {
+        Self { not_before: Some(now + STARTUP_DELAY), ..Self::default() }
     }
 
     /// 更新しても直らない。次にログインするまで試さない。
@@ -218,6 +226,10 @@ impl KeepAlive {
 
     pub fn due(&self, now: Instant, rejected: bool) -> bool {
         let wait = if rejected { REFRESH_WHEN_REJECTED } else { REFRESH_EVERY };
+        // ログインが拒まれているときは、起動直後でも直しにいく。
+        if !rejected && self.not_before.is_some_and(|t| now < t) {
+            return false;
+        }
         !self.logged_out && self.last.is_none_or(|last| now.duration_since(last) >= wait)
     }
 }
@@ -471,5 +483,19 @@ mod tests {
         assert!(clear_session(&dir));
         assert!(!login_profile_dir(&dir).exists() && !session_file_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn first_refresh_waits_after_startup_unless_rejected() {
+        let now = Instant::now();
+        let k = KeepAlive::after_startup(now);
+        assert!(!k.due(now, false));
+        assert!(k.due(now + STARTUP_DELAY, false));
+        assert!(k.due(now, true));
     }
 }

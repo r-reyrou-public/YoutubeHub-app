@@ -342,6 +342,9 @@ impl MpvPlayer {
             set_opt_str(&api, handle, "cache-pause-initial", "no");
             set_opt_str(&api, handle, "cache-secs", "30");
             set_opt_str(&api, handle, "demuxer-max-bytes", "128MiB");
+            // 見終わった分の保持は小さくする（既定は 50MiB で、先読みの空き分まで借りる）
+            set_opt_str(&api, handle, "demuxer-max-back-bytes", "16MiB");
+            set_opt_str(&api, handle, "demuxer-donate-buffer", "no");
             set_opt_str(&api, handle, "demuxer-readahead-secs", "20");
             set_opt_str(&api, handle, "demuxer-lavf-probesize", "500000");
             set_opt_str(&api, handle, "demuxer-lavf-analyzeduration", "0.5");
@@ -606,7 +609,9 @@ impl MpvPlayer {
                 return;
             }
         }
-        run_command(&core.api, core.handle, &["sub-add", sub_url, "select"]);
+        // sub-add は字幕を取り終えるまで戻らないので、画面の処理とは別で呼ぶ。
+        let (core, url) = (core.clone(), sub_url.to_string());
+        std::thread::spawn(move || run_command(&core.api, core.handle, &["sub-add", &url, "select"]));
     }
 
     pub fn poll_status(&self) -> PlayerStatus {

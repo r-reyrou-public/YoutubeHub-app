@@ -6,6 +6,7 @@ use eframe::egui::{self, RichText};
 
 use crate::channel_sort;
 use crate::model::ChannelSummary;
+use crate::ui::thumbnails::ThumbnailCache;
 
 /// (チャンネル ID, 区分) の並び。
 pub type Changes = Vec<(String, String)>;
@@ -29,7 +30,7 @@ impl CategoryEditor {
         self.undo.clear();
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, channels: &[ChannelSummary], busy: bool) -> Changes {
+    pub fn show(&mut self, thumbs: &mut ThumbnailCache, ctx: &egui::Context, channels: &[ChannelSummary], busy: bool) -> Changes {
         if !self.open {
             return Vec::new();
         }
@@ -42,11 +43,11 @@ impl CategoryEditor {
             if ui.input(|i| i.viewport().close_requested()) {
                 self.open = false;
             }
-            self.ui(ui, channels, busy)
+            self.ui(ui, thumbs, channels, busy)
         })
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, channels: &[ChannelSummary], busy: bool) -> Changes {
+    fn ui(&mut self, ui: &mut egui::Ui, thumbs: &mut ThumbnailCache, channels: &[ChannelSummary], busy: bool) -> Changes {
         // AI が区分を書き換えている間は触らない。古い「元に戻す」も捨てる。
         if busy {
             self.undo.clear();
@@ -79,7 +80,7 @@ impl CategoryEditor {
             self.move_bar(ui, channels, &rows, &visible, busy, &mut moved)
         });
 
-        egui::CentralPanel::default().show(ui, |ui| self.channel_pane(ui, &visible));
+        egui::CentralPanel::default().show(ui, |ui| self.channel_pane(ui, thumbs, &visible));
 
         if moved.is_empty() {
             return moved;
@@ -181,7 +182,7 @@ impl CategoryEditor {
         });
     }
 
-    fn channel_pane(&mut self, ui: &mut egui::Ui, visible: &[&ChannelSummary]) {
+    fn channel_pane(&mut self, ui: &mut egui::Ui, thumbs: &mut ThumbnailCache, visible: &[&ChannelSummary]) {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
@@ -208,6 +209,7 @@ impl CategoryEditor {
                             self.checked.remove(&ch.channel_id);
                         }
                     }
+                    thumbs.avatar(ui, &ch.avatar_url, height);
                     ui.dnd_drag_source(
                         egui::Id::new(("cat_drag", &ch.channel_id)),
                         ch.channel_id.clone(),
@@ -338,9 +340,10 @@ mod tests {
         let ctx = egui::Context::default();
         let channels = [channel("a", "ゲーム/RPG/実況"), channel("b", "")];
         let mut editor = CategoryEditor { open: true, ..Default::default() };
+        let mut thumbs = ThumbnailCache::new(ctx.clone());
         let mut changes = Changes::new();
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            changes = editor.ui(ui, &channels, false);
+            changes = editor.ui(ui, &mut thumbs, &channels, false);
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());

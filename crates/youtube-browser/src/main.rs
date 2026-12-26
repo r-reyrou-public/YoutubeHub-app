@@ -24,6 +24,17 @@ use win::{
     show_error_dialog, start_ipc_server, try_acquire_single_instance,
 };
 
+fn app_icon() -> egui::IconData {
+    let image = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .expect("assets/icon.png")
+        .into_rgba8();
+    egui::IconData {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let initial_cmd = parse_cli_args(&args);
@@ -62,6 +73,7 @@ fn main() -> eframe::Result<()> {
     let bounds = load_window_bounds(&data_dir);
     let viewport = egui::ViewportBuilder::default()
         .with_title("YouTube Hub")
+        .with_icon(app_icon())
         .with_position(egui::pos2(bounds.x, bounds.y))
         .with_inner_size([bounds.width.max(720.0), bounds.height.max(480.0)])
         .with_min_inner_size([720.0, 480.0])
