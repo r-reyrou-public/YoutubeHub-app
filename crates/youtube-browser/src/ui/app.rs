@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, CornerRadius, Key, Layout, RichText, Sense, Stroke, Vec2};
 
 use crate::ai::{AiClientConfig, categorize_channels, list_models, test_provider};
+use crate::gesture::{self, GestureAction, GestureSettings, GestureStroke};
 use crate::channel_sort::{self, STALE};
 use crate::auth::{
     AuthSession, KeepAlive, clear_session, load_session, login_profile_dir, refresh_login,
@@ -201,6 +202,8 @@ pub struct YoutubeBrowserApp {
     settings: AppSettings,
     show_settings_modal: bool,
     settings_tab: SettingsTab,
+    /// 右ボタンを押している間のマウスジェスチャー。
+    stroke: Option<GestureStroke>,
     settings_draft: AppSettings,
     ai_show_api_key: bool,
     /// この PC で見つかった AI の CLI。
@@ -381,6 +384,7 @@ impl YoutubeBrowserApp {
             settings,
             show_settings_modal: false,
             settings_tab: SettingsTab::default(),
+            stroke: None,
             ai_show_api_key: false,
             ai_clis: crate::ai_cli::installed(),
             ai_test_running: false,
@@ -1920,11 +1924,7 @@ impl YoutubeBrowserApp {
         let reopen_tab =
             ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::T));
         if reopen_tab {
-            if let Some(tab) = self.closed_tabs.pop() {
-                self.tabs.push(tab);
-                self.active_tab_idx = self.tabs.len() - 1;
-                self.omnibox_text = self.tabs[self.active_tab_idx].current.display_url();
-            }
+            self.reopen_tab();
         }
 
         let close_tab = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::W));
@@ -1934,8 +1934,7 @@ impl YoutubeBrowserApp {
 
         let next_tab = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Tab));
         if next_tab && self.tabs.len() > 1 {
-            self.active_tab_idx = (self.active_tab_idx + 1) % self.tabs.len();
-            self.omnibox_text = self.tabs[self.active_tab_idx].current.display_url();
+            self.select_tab((self.active_tab_idx + 1) % self.tabs.len());
         }
 
         let reload =
@@ -1997,6 +1996,85 @@ impl YoutubeBrowserApp {
                 self.apply_action(UiAction::PlayerToggleMiniMode, ctx);
             }
         }
+    }
+
+    /// 右ドラッグを追い、離したときに割り当てた操作を呼ぶ。
+    /// 動かさずに離した場合は、いつもの右クリックメニューになる。
+    fn handle_gestures(&mut self, ctx: &egui::Context) {
+        if !self.settings.gestures.enabled || self.show_settings_modal {
+            self.stroke = None;
+            return;
+        }
+        let finished = ctx.input(|i| gesture::track(&mut self.stroke, &i.events));
+        if let Some(pattern) = finished {
+            self.run_gesture(self.settings.gestures.action(&pattern), ctx);
+        }
+        let Some(stroke) = &self.stroke else {
+            return;
+        };
+        let pattern = stroke.pattern().to_string();
+        let action = self.settings.gestures.action(&pattern);
+        if !pattern.is_empty() {
+            let text = match action {
+                GestureAction::None => gesture::arrows(&pattern),
+                _ => format!("{}  {}", gesture::arrows(&pattern), action.label()),
+            };
+            egui::Area::new(egui::Id::new("gesture_hint"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).inner_margin(16.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).size(22.0)).extend());
+                    });
+                });
+        }
+    }
+
+    fn run_gesture(&mut self, action: GestureAction, ctx: &egui::Context) {
+        use GestureAction as G;
+        // 左ペインの操作やページの移動は、全画面を抜けてから行う
+        if self.fullscreen_mode && !matches!(action, G::None | G::ToggleFullscreen) {
+            self.apply_action(UiAction::PlayerToggleFullscreen, ctx);
+        }
+        let tabs = self.tabs.len();
+        match action {
+            G::None => {}
+            G::Back => self.apply_action(UiAction::GoBack, ctx),
+            G::Forward => self.apply_action(UiAction::GoForward, ctx),
+            G::Home => self.apply_action(
+                UiAction::NavigateCurrent(NavTarget::Home { category_params: None, category_title: None }),
+                ctx,
+            ),
+            G::ToggleSidebar => self.set_left_pane(!self.sidebar_open, self.settings.left_tab),
+            G::ShowYouTubeTab => self.set_left_pane(true, LeftTab::YouTube),
+            G::ShowMyListsTab => self.set_left_pane(true, LeftTab::MyLists),
+            G::ShowTempTab => self.set_left_pane(true, LeftTab::Temp),
+            G::ToggleRelated => self.related_open = !self.related_open,
+            G::NewTab => self.open_new_tab(
+                NavTarget::Home { category_params: None, category_title: None },
+                true,
+            ),
+            G::CloseTab => self.close_tab(self.active_tab_idx),
+            G::ReopenTab => self.reopen_tab(),
+            G::PrevTab => self.select_tab((self.active_tab_idx + tabs - 1) % tabs),
+            G::NextTab => self.select_tab((self.active_tab_idx + 1) % tabs),
+            G::Reload => self.apply_action(UiAction::Reload, ctx),
+            G::ToggleTheater => self.apply_action(UiAction::PlayerToggleTheater, ctx),
+            G::ToggleFullscreen => self.apply_action(UiAction::PlayerToggleFullscreen, ctx),
+        }
+    }
+
+    fn reopen_tab(&mut self) {
+        if let Some(tab) = self.closed_tabs.pop() {
+            self.tabs.push(tab);
+            self.select_tab(self.tabs.len() - 1);
+        }
+    }
+
+    fn select_tab(&mut self, idx: usize) {
+        self.active_tab_idx = idx;
+        self.omnibox_text = self.tabs[idx].current.display_url();
     }
 
     fn apply_action(&mut self, action: UiAction, ctx: &egui::Context) {
@@ -4440,7 +4518,7 @@ impl YoutubeBrowserApp {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_width(520.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (tab, label) in SettingsTab::ALL {
                         ui.selectable_value(&mut self.settings_tab, tab, label);
                     }
@@ -4522,6 +4600,9 @@ impl YoutubeBrowserApp {
                         .desired_width(400.0),
                 );
 
+                }
+                if tab == SettingsTab::Gesture {
+                    gesture_tab(ui, &mut self.settings_draft.gestures);
                 }
                 if tab == SettingsTab::Ai {
                 ui.label(RichText::new("🤖 AI チャンネル分類設定").strong());
@@ -4849,6 +4930,40 @@ impl YoutubeBrowserApp {
     }
 }
 
+fn gesture_tab(ui: &mut egui::Ui, settings: &mut GestureSettings) {
+    ui.checkbox(&mut settings.enabled, "マウスジェスチャーを使う");
+    ui.label(
+        RichText::new("右ボタンを押したまま動かして、離すと実行します。動かさなければ、いつもの右クリックです。")
+            .size(11.5)
+            .color(TEXT_SECONDARY),
+    );
+    ui.add_space(6.0);
+    ui.add_enabled_ui(settings.enabled, |ui| {
+        egui::Grid::new("gesture_grid").striped(true).spacing([24.0, 6.0]).show(ui, |ui| {
+            for (pattern, arrows) in gesture::PATTERNS {
+                ui.label(RichText::new(arrows).size(16.0));
+                let mut action = settings.action(pattern);
+                egui::ComboBox::from_id_salt(("gesture", pattern))
+                    .width(240.0)
+                    .selected_text(action.label())
+                    .show_ui(ui, |ui| {
+                        for (value, label) in GestureAction::ALL {
+                            ui.selectable_value(&mut action, value, label);
+                        }
+                    });
+                if action != settings.action(pattern) {
+                    settings.actions.insert(pattern.to_string(), action);
+                }
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        if ui.button("初期設定に戻す").clicked() {
+            settings.actions = GestureSettings::default().actions;
+        }
+    });
+}
+
 fn render_search_channel_card(
     ui: &mut egui::Ui,
     ch: &ChannelSummary,
@@ -5068,6 +5183,7 @@ impl eframe::App for YoutubeBrowserApp {
         self.tick_player_sync();
         self.update_suggestions_if_needed();
         self.handle_shortcuts(&ctx);
+        self.handle_gestures(&ctx);
 
         // ウィンドウの画面モード（最大化・通常サイズ・位置）を保持・保存
         let close_requested = ctx.input(|i| i.viewport().close_requested());
@@ -5274,6 +5390,17 @@ fn render_load_more_footer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gesture_tab_draws_and_keeps_the_assignments() {
+        let ctx = egui::Context::default();
+        let mut settings = GestureSettings::default();
+        let before = settings.actions.clone();
+        let mut out = ctx.run_ui(Default::default(), |ui| gesture_tab(ui, &mut settings));
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+        assert_eq!(settings.actions, before);
+    }
 
     #[test]
     fn scale_scroll_events_scales_wheel_and_skips_zoom() {

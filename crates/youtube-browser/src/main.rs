@@ -7,6 +7,7 @@ mod bridge;
 mod channel_sort;
 mod db;
 mod dpapi;
+mod gesture;
 mod innertube;
 mod model;
 mod mpv;

@@ -794,6 +794,7 @@ pub struct AppSettings {
     /// 字幕の背景の濃さ（0〜100）。
     pub caption_background: u8,
     pub show_creator_overlays: bool,
+    pub gestures: crate::gesture::GestureSettings,
 }
 
 impl AppSettings {
@@ -828,6 +829,7 @@ impl Default for AppSettings {
             caption_color: "#FFFFFF".to_string(),
             caption_background: 75,
             show_creator_overlays: true,
+            gestures: Default::default(),
             ai_provider: AiProvider::Gemini,
             ai_endpoint: String::new(),
             ai_api_key: String::new(),

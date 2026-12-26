@@ -11,15 +11,17 @@ pub enum SettingsTab {
     ApiGuide,
     Connect,
     View,
+    Gesture,
     Ai,
 }
 
 impl SettingsTab {
-    pub const ALL: [(SettingsTab, &'static str); 5] = [
+    pub const ALL: [(SettingsTab, &'static str); 6] = [
         (Self::Login, "Google ログイン"),
         (Self::ApiGuide, "API の取得"),
         (Self::Connect, "マイリストの接続"),
         (Self::View, "再生・表示"),
+        (Self::Gesture, "マウス操作"),
         (Self::Ai, "AI 分類"),
     ];
 }
