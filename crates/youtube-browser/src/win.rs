@@ -134,6 +134,9 @@ mod platform {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    };
     use windows::Win32::System::Power::{
         ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
     };
@@ -437,6 +440,10 @@ mod platform {
     pub struct SleepInhibitor {
         active: bool,
         last_refresh: Option<std::time::Instant>,
+        /// 画面とシステムを起こしておく指定の切り替え。テストでは偽物にする。
+        keep_awake: fn(bool),
+        /// 無操作の時間を数え直す。
+        reset_idle: fn(),
     }
 
     impl SleepInhibitor {
@@ -444,6 +451,8 @@ mod platform {
             Self {
                 active: false,
                 last_refresh: None,
+                keep_awake: set_execution_state,
+                reset_idle: reset_idle_timer,
             }
         }
 
@@ -455,21 +464,41 @@ mod platform {
                         .map(|t| t.elapsed() >= std::time::Duration::from_secs(30))
                         .unwrap_or(true);
                 if need_refresh {
-                    unsafe {
-                        let _ = SetThreadExecutionState(
-                            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
-                        );
-                    }
+                    (self.keep_awake)(true);
+                    // 上の指定ではスクリーンセーバーは止まらないので、無操作の時間も数え直す
+                    (self.reset_idle)();
                     self.active = true;
                     self.last_refresh = Some(std::time::Instant::now());
                 }
             } else if self.active {
-                unsafe {
-                    let _ = SetThreadExecutionState(ES_CONTINUOUS);
-                }
+                (self.keep_awake)(false);
                 self.active = false;
                 self.last_refresh = None;
             }
+        }
+    }
+
+    fn set_execution_state(on: bool) {
+        let state = if on {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        unsafe {
+            let _ = SetThreadExecutionState(state);
+        }
+    }
+
+    /// 移動量 0 のマウス入力を送る。カーソルは動かない。
+    fn reset_idle_timer() {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
+            },
+        };
+        unsafe {
+            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
         }
     }
 
@@ -496,6 +525,32 @@ mod platform {
     #[allow(dead_code)]
     fn _keep_imports() {
         let _ = FILE_GENERIC_READ;
+    }
+
+    #[cfg(test)]
+    mod sleep_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NUDGES: AtomicUsize = AtomicUsize::new(0);
+
+        #[test]
+        fn playing_video_keeps_resetting_the_idle_timer() {
+            let mut s = SleepInhibitor::new();
+            s.keep_awake = |_| {};
+            s.reset_idle = || {
+                NUDGES.fetch_add(1, Ordering::SeqCst);
+            };
+            s.set_active(true);
+            s.set_active(true);
+            assert_eq!(NUDGES.load(Ordering::SeqCst), 1);
+            // 30秒たったら、もう一度数え直す
+            s.last_refresh = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
+            s.set_active(true);
+            assert_eq!(NUDGES.load(Ordering::SeqCst), 2);
+            s.set_active(false);
+            assert_eq!(NUDGES.load(Ordering::SeqCst), 2);
+        }
     }
 }
 

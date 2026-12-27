@@ -534,6 +534,7 @@ impl MyLists {
             thumbs,
             p.items.len(),
             |i| (to_video(&p.items[i]).thumbnail_url, p.items[i].title.clone()),
+            |_| false,
             |ui, i| {
                 for (label, e) in [
                     ("ここから連続再生", PaneEdit::Play),

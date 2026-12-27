@@ -3,6 +3,7 @@
 mod ai;
 mod ai_cli;
 mod auth;
+mod bookmarks;
 mod bridge;
 mod channel_sort;
 mod db;

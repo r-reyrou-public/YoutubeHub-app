@@ -757,6 +757,7 @@ pub enum LeftTab {
     YouTube,
     MyLists,
     Temp,
+    Bookmarks,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

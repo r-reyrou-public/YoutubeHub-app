@@ -18,7 +18,7 @@ const READ_ONLY: &str = "ro-";
 pub struct WebPlaylists(pub Arc<InnerTubeClient>);
 
 impl WebPlaylists {
-    fn call(&self, endpoint: &str, body: Value) -> Result<Value, String> {
+    pub(crate) fn call(&self, endpoint: &str, body: Value) -> Result<Value, String> {
         if !self.0.current_session().is_logged_in() {
             return Err("Google にログインしていません。右上の「Googleログイン」でログインしてください".into());
         }
@@ -29,7 +29,7 @@ impl WebPlaylists {
         Ok(val)
     }
 
-    fn edit(&self, playlist_id: &str, action: Value) -> Result<Value, String> {
+    pub(crate) fn edit(&self, playlist_id: &str, action: Value) -> Result<Value, String> {
         let val = self.call("browse/edit_playlist", json!({ "playlistId": playlist_id, "actions": [action] }))?;
         if val["status"] == "STATUS_SUCCEEDED" {
             Ok(val)
@@ -39,7 +39,7 @@ impl WebPlaylists {
     }
 
     /// 全ページを読む。
-    fn pages(&self, browse_id: &str, mut each: impl FnMut(&Value) -> Option<String>) -> Result<(), String> {
+    pub(crate) fn pages(&self, browse_id: &str, mut each: impl FnMut(&Value) -> Option<String>) -> Result<(), String> {
         let mut body = json!({ "browseId": browse_id });
         for _ in 0..MAX_PAGES {
             let val = self.call("browse", body)?;
@@ -158,7 +158,7 @@ fn summary(id: String, title: String, item_count: usize) -> PlaylistSummary {
 }
 
 /// 最初に見つかった key の中身。
-fn find<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
+pub(crate) fn find<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
     match val {
         Value::Object(map) => map.get(key).or_else(|| map.values().find_map(|v| find(v, key))),
         Value::Array(arr) => arr.iter().find_map(|v| find(v, key)),
@@ -166,11 +166,11 @@ fn find<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
-fn find_token(val: &Value) -> Option<String> {
+pub(crate) fn find_token(val: &Value) -> Option<String> {
     find(val, "continuationCommand")?["token"].as_str().map(str::to_string)
 }
 
-fn text(val: &Value) -> String {
+pub(crate) fn text(val: &Value) -> String {
     val["simpleText"]
         .as_str()
         .or_else(|| val["content"].as_str())
@@ -186,7 +186,7 @@ fn text(val: &Value) -> String {
 }
 
 /// 再生リストの中身が入っている部分（おすすめ欄などは含めない）。
-fn list_node(val: &Value) -> Option<&Value> {
+pub(crate) fn list_node(val: &Value) -> Option<&Value> {
     find(val, "appendContinuationItemsAction")
         .or_else(|| find(val, "playlistVideoListRenderer"))
         .or_else(|| find(val, "itemSectionRenderer"))

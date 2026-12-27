@@ -99,6 +99,14 @@ pub enum UiAction {
     StartAiCategorize {
         only_uncategorized: bool,
     },
+    ToggleBookmark(VideoSummary),
+    SetPlaylistSaved {
+        playlist: PlaylistSummary,
+        save: bool,
+    },
+    EditChannelCategory {
+        channel_id: String,
+    },
     SetChannelCategory {
         channel_id: String,
         category: String,
@@ -113,6 +121,7 @@ pub fn render_video_card(
     thumbs: &mut ThumbnailCache,
     in_watch_later: bool,
     width: f32,
+    subscription: Option<Option<&str>>,
     actions: &mut Vec<UiAction>,
 ) {
     let inner_w = (width - 16.0).max(220.0);
@@ -282,6 +291,24 @@ pub fn render_video_card(
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                // 投稿者の登録状態。未登録なら登録ボタン、登録済みなら保存先の区分。
+                if let Some(state) = subscription {
+                    ui.spacing_mut().button_padding.y = 0.0;
+                    match state {
+                        Some(category) => {
+                            category_button(ui, &video.channel_id, category, None, actions);
+                        }
+                        None => {
+                            if ui.small_button("チャンネル登録").clicked() {
+                                actions.push(UiAction::ToggleSubscribe {
+                                    channel_id: video.channel_id.clone(),
+                                    subscribe: true,
+                                    params: None,
+                                });
+                            }
+                        }
+                    }
+                }
                 let wl_label = if in_watch_later { "✓ 後で見る" } else { "+ 後で見る" };
                 if ui
                     .small_button(wl_label)
@@ -290,6 +317,7 @@ pub fn render_video_card(
                 {
                     actions.push(UiAction::ToggleWatchLater(video.clone()));
                 }
+                bookmark_button(ui, video, true, actions);
                 if ui
                     .small_button("一時保存")
                     .on_hover_text("左ペインの一時保存へ追加")
@@ -313,6 +341,42 @@ pub fn render_video_card(
             });
         });
     });
+}
+
+/// タイルに出す登録状態。投稿者が分からない動画には何も出さない。
+pub fn tile_subscription<'a>(
+    channels: &'a [ChannelSummary],
+    channel_id: &str,
+) -> Option<Option<&'a str>> {
+    if channel_id.is_empty() {
+        return None;
+    }
+    Some(
+        channels
+            .iter()
+            .find(|c| c.channel_id == channel_id)
+            .map(|c| c.category.as_str()),
+    )
+}
+
+/// ブックマーク済みの動画 ID。画面ごとに引数で回さず、egui の一時領域に置く。
+pub fn bookmarked_ids_key() -> egui::Id {
+    egui::Id::new("bookmarked_ids")
+}
+
+fn is_bookmarked(ui: &Ui, video_id: &str) -> bool {
+    ui.data(|d| d.get_temp::<std::sync::Arc<std::collections::HashSet<String>>>(bookmarked_ids_key()))
+        .is_some_and(|ids| ids.contains(video_id))
+}
+
+fn bookmark_button(ui: &mut Ui, video: &VideoSummary, small: bool, actions: &mut Vec<UiAction>) {
+    let marked = is_bookmarked(ui, &video.video_id);
+    let button = egui::Button::new(if marked { "★" } else { "☆" });
+    let button = if small { button.small() } else { button };
+    let hover = if marked { "ブックマークから外す" } else { "ブックマークに追加" };
+    if ui.add(button).on_hover_text(hover).clicked() {
+        actions.push(UiAction::ToggleBookmark(video.clone()));
+    }
 }
 
 fn handle_video_click(resp: &egui::Response, video: &VideoSummary, actions: &mut Vec<UiAction>) {
@@ -347,6 +411,12 @@ fn video_context_menu(
             actions.push(UiAction::ToggleWatchLater(video.clone()));
             ui.close();
         }
+        let marked = is_bookmarked(ui, &video.video_id);
+        let mark_text = if marked { "ブックマークから外す" } else { "ブックマークに追加" };
+        if ui.button(mark_text).clicked() {
+            actions.push(UiAction::ToggleBookmark(video.clone()));
+            ui.close();
+        }
         if !video.channel_id.is_empty() && ui.button("チャンネルを開く").clicked() {
             actions.push(UiAction::NavigateCurrent(NavTarget::Channel {
                 channel_id: video.channel_id.clone(),
@@ -379,6 +449,8 @@ pub fn render_video_grid(
     thumbs: &mut ThumbnailCache,
     watch_later_ids: &std::collections::HashSet<String>,
     hide_shorts: bool,
+    // 登録状態をタイルに出すときは、登録一覧を渡す。
+    subscriptions: Option<&[ChannelSummary]>,
     actions: &mut Vec<UiAction>,
 ) {
     let filtered: Vec<&VideoSummary> = videos
@@ -401,7 +473,8 @@ pub fn render_video_grid(
             ui.spacing_mut().item_spacing.x = spacing;
             for v in chunk {
                 let in_wl = watch_later_ids.contains(&v.video_id);
-                render_video_card(ui, v, thumbs, in_wl, card_w, actions);
+                let subscription = subscriptions.and_then(|list| tile_subscription(list, &v.channel_id));
+                render_video_card(ui, v, thumbs, in_wl, card_w, subscription, actions);
             }
         });
         ui.add_space(10.0);
@@ -530,6 +603,7 @@ pub fn render_history_list(
                             if ui.small_button(wl_lbl).clicked() {
                                 actions.push(UiAction::ToggleWatchLater(summary.clone()));
                             }
+                            bookmark_button(ui, &summary, true, actions);
                             if ui.small_button("一時保存").clicked() {
                                 actions.push(UiAction::AddToTemp(summary.clone()));
                             }
@@ -688,6 +762,8 @@ pub struct WatchRenderCtx<'a> {
     pub related_open: &'a mut bool,
     pub is_logged_in: bool,
     pub prefs: PlayerPrefs,
+    /// 投稿者のチャンネルを保存している区分。
+    pub channel_category: &'a str,
 }
 
 pub fn render_watch_page(
@@ -717,6 +793,7 @@ pub fn render_watch_page(
         related_open,
         is_logged_in,
         prefs,
+        channel_category,
     } = ctx;
 
     let avail_w = ui.available_width();
@@ -821,6 +898,7 @@ pub fn render_watch_page(
                             note_draft,
                             status.position_secs as u64,
                             is_logged_in,
+                            channel_category,
                             actions,
                         );
                         ui.add_space(12.0);
@@ -1093,6 +1171,45 @@ pub fn render_volume_slider(ui: &mut Ui, width: f32, volume: &mut f64, muted: bo
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 保存している区分の表示名。
+pub fn category_label(category: &str) -> &str {
+    match category.trim() {
+        "" => "未分類",
+        c => c,
+    }
+}
+
+/// 登録済みのチャンネルで、登録ボタンの代わりに区分を出す。
+/// 押すと区分の変更、右クリックで登録解除。
+pub fn category_button(
+    ui: &mut Ui,
+    channel_id: &str,
+    category: &str,
+    unsubscribe_params: Option<&str>,
+    actions: &mut Vec<UiAction>,
+) {
+    let button = egui::Button::new(
+        RichText::new(format!("📁 {}", category_label(category))).color(TEXT_PRIMARY),
+    )
+    .fill(BG_HOVER);
+    let resp = ui
+        .add(button)
+        .on_hover_text("登録済み。クリックで区分を変更、右クリックで登録解除");
+    if resp.clicked() {
+        actions.push(UiAction::EditChannelCategory { channel_id: channel_id.to_string() });
+    }
+    resp.context_menu(|ui| {
+        if ui.button("チャンネル登録を解除...").clicked() {
+            actions.push(UiAction::ToggleSubscribe {
+                channel_id: channel_id.to_string(),
+                subscribe: false,
+                params: unsubscribe_params.map(str::to_string),
+            });
+            ui.close();
+        }
+    });
+}
+
 fn render_watch_metadata(
     ui: &mut Ui,
     thumbs: &mut ThumbnailCache,
@@ -1103,6 +1220,7 @@ fn render_watch_metadata(
     note_draft: &mut String,
     current_pos_secs: u64,
     is_logged_in: bool,
+    channel_category: &str,
     actions: &mut Vec<UiAction>,
 ) {
     ui.label(
@@ -1128,23 +1246,26 @@ fn render_watch_metadata(
             ui.label(RichText::new(&d.subscriber_count_text).size(12.0).color(TEXT_SECONDARY));
         }
         if !d.channel_id.is_empty() {
-            let sub_lbl = if d.is_subscribed { "✓ 登録済み" } else { "チャンネル登録" };
-            let sub_btn = egui::Button::new(
-                RichText::new(sub_lbl).color(if d.is_subscribed { TEXT_PRIMARY } else { Color32::BLACK }),
-            )
-            .fill(if d.is_subscribed { BG_HOVER } else { Color32::WHITE });
-            if ui.add(sub_btn).clicked() {
-                let target_sub = !d.is_subscribed;
-                let params = if target_sub {
-                    d.subscribe_params.clone()
-                } else {
-                    d.unsubscribe_params.clone()
-                };
-                actions.push(UiAction::ToggleSubscribe {
-                    channel_id: d.channel_id.clone(),
-                    subscribe: target_sub,
-                    params,
-                });
+            if d.is_subscribed {
+                category_button(
+                    ui,
+                    &d.channel_id,
+                    channel_category,
+                    d.unsubscribe_params.as_deref(),
+                    actions,
+                );
+            } else {
+                let sub_btn = egui::Button::new(
+                    RichText::new("チャンネル登録").color(Color32::BLACK),
+                )
+                .fill(Color32::WHITE);
+                if ui.add(sub_btn).clicked() {
+                    actions.push(UiAction::ToggleSubscribe {
+                        channel_id: d.channel_id.clone(),
+                        subscribe: true,
+                        params: d.subscribe_params.clone(),
+                    });
+                }
             }
         }
 
@@ -1179,6 +1300,19 @@ fn render_watch_metadata(
             };
             actions.push(UiAction::SetLike(d.video_id.clone(), next));
         }
+
+        let marked = VideoSummary {
+            video_id: d.video_id.clone(),
+            title: d.title.clone(),
+            channel: d.channel.clone(),
+            channel_id: d.channel_id.clone(),
+            channel_url: d.channel_url.clone(),
+            duration_secs: d.duration_secs,
+            duration: d.duration.clone(),
+            thumbnail_url: d.thumbnail_url.clone(),
+            ..Default::default()
+        };
+        bookmark_button(ui, &marked, false, actions);
 
         let wl_lbl = if in_watch_later { "✓ 後で見る" } else { "+ 後で見る" };
         if ui.button(wl_lbl).clicked() {

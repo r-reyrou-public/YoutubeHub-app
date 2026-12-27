@@ -105,6 +105,26 @@ impl BrowserDb {
         settings
     }
 
+    /// 前回同期したブックマークと保存した再生リスト。起動直後や通信できないときに使う。
+    pub fn load_library(&self) -> crate::bookmarks::Library {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM browser_settings WHERE key = 'library'", [], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save_library(&self, library: &crate::bookmarks::Library) -> Result<(), DbError> {
+        let json = serde_json::to_string(library).unwrap_or_else(|_| "{}".to_string());
+        self.conn.execute(
+            "INSERT INTO browser_settings (key, value) VALUES ('library', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
     pub fn save_settings(&mut self, settings: &AppSettings) -> Result<(), DbError> {
         let mut to_store = settings.clone();
         if !to_store.ai_api_key.is_empty() && !to_store.ai_api_key.starts_with("dpapi:") {

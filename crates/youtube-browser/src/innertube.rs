@@ -994,6 +994,13 @@ fn server_logged_in(val: &Value) -> Option<bool> {
         .map(|p| p["value"] == "1")
 }
 
+/// 応答の中の、渡した範囲にある動画だけを拾う。
+pub(crate) fn videos_in(val: &Value, context_tag: &str) -> Vec<VideoSummary> {
+    let mut out = Vec::new();
+    collect_videos(val, &mut HashSet::new(), &mut out, context_tag);
+    out
+}
+
 fn parse_feed_response(val: &Value, context_tag: &str) -> FeedPage {
     let mut page = FeedPage::default();
     let mut seen_videos = HashSet::new();
