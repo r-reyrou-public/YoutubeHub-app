@@ -88,6 +88,7 @@ YouTube Browser と YouTube Playlist Player を1つにまとめるアプリで�
 ### 前提環境
 - Rust ツールチェーン (`edition = 2024` 対応版)
 - Windows 10 / 11 (x64)
+- Visual Studio Build Tools（「C++ によるデスクトップ開発」。MSVC と Windows SDK。ビルドに必要）
 - WebView2 ランタイム（ログイン機能を使用する場合）
 - （任意）`node.exe`（`FastStreamResolver` の高速 JS 署名解決用）
 
