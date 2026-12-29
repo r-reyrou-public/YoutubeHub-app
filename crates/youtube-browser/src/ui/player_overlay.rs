@@ -86,6 +86,14 @@ pub fn controls_visible(ui: &Ui, video: Rect, paused: bool, menu_open: bool) -> 
     paused || menu_open || shown_at.is_some_and(|t| now - t < SHOW_SECS)
 }
 
+/// 操作を出していない間は、映像の上のマウスカーソルも消す。
+/// 終了画面などが指の形にした後でも消せるように、重ねる表示の後で呼ぶ。
+pub fn hide_idle_cursor(ui: &Ui, video: &egui::Response, controls: bool) {
+    if !controls && video.contains_pointer() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+    }
+}
+
 fn open_target(ui: &Ui, target: &Target, actions: &mut Vec<UiAction>) {
     actions.push(match target {
         Target::Video(id) => UiAction::PlayVideoFromContext(
@@ -599,6 +607,33 @@ mod tests {
     fn mark_at_the_top_left_goes_back_to_the_list() {
         assert!(matches!(click_at(pos2(30.0, 20.0))[..], [UiAction::BackToList]));
         assert!(click_at(pos2(300.0, 200.0)).is_empty());
+    }
+
+    #[test]
+    fn cursor_disappears_together_with_the_controls() {
+        let ctx = egui::Context::default();
+        let video = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+        let cursor = |time: f64, pointer: Option<Pos2>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            input.events.extend(pointer.map(egui::Event::PointerMoved));
+            let mut out = ctx.run_ui(input, |ui| {
+                let resp = ui.interact(video, ui.id().with("video"), Sense::click());
+                let controls = controls_visible(ui, video, false, false);
+                hide_idle_cursor(ui, &resp, controls);
+            });
+            out.textures_delta.clear();
+            out.platform_output.cursor_icon
+        };
+        cursor(0.0, None);
+        assert_ne!(cursor(1.0, Some(pos2(100.0, 100.0))), egui::CursorIcon::None);
+        assert_eq!(cursor(5.0, None), egui::CursorIcon::None);
+        assert_ne!(cursor(6.0, Some(pos2(101.0, 100.0))), egui::CursorIcon::None);
+        // 映像の外では消さない。
+        assert_ne!(cursor(20.0, Some(pos2(700.0, 500.0))), egui::CursorIcon::None);
     }
 
     #[test]

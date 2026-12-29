@@ -8,6 +8,7 @@ use crate::mpv::{MpvPlayer, PlayerStatus};
 use crate::stream::ResolvedStream;
 use crate::ui::player_overlay::{
     PlayerPrefs, controls_visible, draw_back_mark, draw_controls, draw_creator_overlays,
+    hide_idle_cursor,
 };
 use crate::ui::theme::{ACCENT_BLUE, BG_CARD, BG_HOVER, BG_SURFACE, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY, YT_RED};
 use crate::ui::thumbnails::ThumbnailCache;
@@ -1028,6 +1029,7 @@ pub fn render_player_box(
         if ready && prefs.creator_overlays && let Some((overlays, subscribed)) = overlays {
             draw_creator_overlays(ui, video_rect, overlays, status, subscribed, controls, thumbs, actions);
         }
+        hide_idle_cursor(ui, &resp, controls);
         if controls && back_mark {
             draw_back_mark(ui, video_rect, actions);
         }

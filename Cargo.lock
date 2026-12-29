@@ -6236,7 +6236,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-auth-helper"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -6246,7 +6246,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-browser"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "chrono",
  "eframe",
