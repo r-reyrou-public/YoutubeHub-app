@@ -17,6 +17,8 @@ use crate::auth::{
 };
 use crate::bridge::{launch_mediaplayer, load_mediaplayer_playlists, resolve_media_player_dir};
 use crate::db::BrowserDb;
+use crate::page_cache::PageCache;
+use crate::playback_log;
 use crate::innertube::{ChannelPageData, FeedPage, InnerTubeClient};
 use crate::model::{
     LeftTab, WriteMethod,
@@ -53,7 +55,8 @@ use crate::win::{
 enum PagePayload {
     Home(FeedPage),
     Subscriptions(FeedPage),
-    CategoryFeed { path: String, videos: Vec<VideoSummary>, channels: usize, failed: usize },
+    /// `partial` は、長さを足す前の先出し。
+    CategoryFeed { path: String, videos: Vec<VideoSummary>, channels: usize, failed: usize, partial: bool },
     LocalHistory(Vec<crate::model::HistoryEntry>),
     RemoteHistory(FeedPage),
     WatchLater {
@@ -140,31 +143,86 @@ enum BgEvent {
     MediaPlayerPlaylistsLoaded(Result<(PathBuf, Vec<MediaPlayerPlaylistView>), String>),
 }
 
+/// 再生の指示から映像が動き出すまでの計測。
+struct PlayTiming {
+    clicked: Instant,
+    /// 再生先が用意できるまで。None はまだ（先読み済みは 0 になる）。
+    ready_ms: Option<u128>,
+    from: f64,
+}
+
+/// 裏の処理の結果を送る。送ったら描き直しを頼む。
+/// 頼まないと、マウスが止まっている間は結果が取り込まれず、再生や表示の開始が遅れる。
+#[derive(Clone)]
+struct BgSender {
+    tx: Sender<BgEvent>,
+    ctx: egui::Context,
+}
+
+impl BgSender {
+    fn send(&self, event: BgEvent) -> Result<(), std::sync::mpsc::SendError<BgEvent>> {
+        let sent = self.tx.send(event);
+        self.ctx.request_repaint();
+        sent
+    }
+}
+
+/// お気に入りの見出しを覚えるときのキー（区分名と重ならないもの）。
+const FAVORITES_KEY: &str = "\u{2605}";
+
+/// ツリーの見出しの開閉。切り替えた分だけ覚える。
+struct TreeState {
+    open: BTreeMap<String, bool>,
+    changed: bool,
+}
+
+impl TreeState {
+    /// 前回の状態で描く。`forced`（絞り込み中）は開いたままにして、覚えない。
+    fn header(
+        &mut self,
+        ui: &mut egui::Ui,
+        header: egui::CollapsingHeader,
+        key: &str,
+        default_open: bool,
+        forced: bool,
+        body: impl FnOnce(&mut egui::Ui, &mut Self),
+    ) {
+        let was_open = self.open.get(key).copied().unwrap_or(default_open);
+        let mut header = header.default_open(was_open);
+        if forced {
+            header = header.open(Some(true));
+        }
+        let response = header.show(ui, |ui| body(ui, self));
+        if !forced && response.header_response.clicked() {
+            self.open.insert(key.to_string(), !was_open);
+            self.changed = true;
+        }
+    }
+}
+
 /// 区分の木を、折りたためる見出しで描く。
 fn render_category_nodes<'a>(
     ui: &mut egui::Ui,
     nodes: &[channel_sort::Node<Option<&'a ChannelSummary>>],
     force_open: bool,
     show_videos: &mut Option<String>,
+    tree: &mut TreeState,
     row: &mut dyn FnMut(&mut egui::Ui, &'a ChannelSummary),
 ) {
     for node in nodes {
-        let mut header = egui::CollapsingHeader::new(
+        let header = egui::CollapsingHeader::new(
             RichText::new(format!("📁 {} ({})", node.name, node.count))
                 .strong()
                 .size(12.0),
         )
-        .id_salt(("sb_group", &node.path, force_open))
+        .id_salt(("sb_group", &node.path, force_open));
         // 大分類は開いておく。未更新ch は閉じる。
-        .default_open(!node.path.contains('/') && node.path != STALE);
-        if force_open {
-            header = header.open(Some(true));
-        }
-        header.show(ui, |ui| {
+        let default_open = !node.path.contains('/') && node.path != STALE;
+        tree.header(ui, header, &node.path, default_open, force_open, |ui, tree| {
             if ui.small_button("▶ 動画を一覧").clicked() {
                 *show_videos = Some(node.path.clone());
             }
-            render_category_nodes(ui, &node.children, force_open, show_videos, row);
+            render_category_nodes(ui, &node.children, force_open, show_videos, tree, row);
             for ch in node.items.iter().flatten() {
                 row(ui, ch);
             }
@@ -175,7 +233,7 @@ fn render_category_nodes<'a>(
 /// 最終投稿を調べて未更新chを分け、AI に分類させるチャンネルを返す。
 fn sort_stale_channels(
     db: &Arc<Mutex<BrowserDb>>,
-    tx: &Sender<BgEvent>,
+    tx: &BgSender,
     ctx: &egui::Context,
     channels: &[ChannelSummary],
     only_uncategorized: bool,
@@ -295,9 +353,11 @@ pub struct YoutubeBrowserApp {
     mini_player_pinned: bool,
     /// 左ペインを開いている間に星を外したチャンネル。行が急に消えないように残す。
     unstarred_kept: std::collections::HashSet<String>,
+    page_cache: PageCache,
     last_progress_saved_at: Instant,
     last_watchtime_ping_at: Instant,
     playback_started_sent: bool,
+    play_timing: Option<PlayTiming>,
 
     // Per-video local notes & drafts
     note_drafts: HashMap<String, String>,
@@ -313,7 +373,7 @@ pub struct YoutubeBrowserApp {
     transfer_queue: Vec<PlayerTransferItem>,
 
     // Background / IPC
-    bg_tx: Sender<BgEvent>,
+    bg_tx: BgSender,
     bg_rx: Receiver<BgEvent>,
     ipc_rx: Receiver<IpcCommand>,
 
@@ -379,6 +439,7 @@ impl YoutubeBrowserApp {
 
         let thumbs = ThumbnailCache::new(cc.egui_ctx.clone());
         let (bg_tx, bg_rx) = channel();
+        let bg_tx = BgSender { tx: bg_tx, ctx: cc.egui_ctx.clone() };
 
         let start_target = initial_nav.unwrap_or(NavTarget::Home {
             category_params: None,
@@ -465,9 +526,11 @@ impl YoutubeBrowserApp {
             fullscreen_mode: false,
             mini_player_pinned: false,
             unstarred_kept: Default::default(),
+            page_cache: Default::default(),
             last_progress_saved_at: Instant::now(),
             last_watchtime_ping_at: Instant::now(),
             playback_started_sent: false,
+            play_timing: None,
             note_drafts: HashMap::new(),
             notes_cache: HashMap::new(),
             mp_dir_display: String::new(),
@@ -642,7 +705,23 @@ impl YoutubeBrowserApp {
         tab.load_seq = seq;
         tab.empty_continuation_streak = 0;
         tab.auto_load_blocked_token = None;
-        tab.page = TabPage::placeholder_for(&target);
+        let cached = self.page_cache.get(&target, &member_ids(&self.subscribed_channels, &target), Instant::now());
+        let restored = cached.is_some();
+        tab.page = cached.unwrap_or_else(|| TabPage::placeholder_for(&target));
+        if restored {
+            // 覚えていた分をそのまま出す。視聴の進み具合だけ今のものにする
+            if let TabPage::Home { videos, .. }
+            | TabPage::Subscriptions { videos, .. }
+            | TabPage::Search { videos, .. }
+            | TabPage::Channel { videos, .. }
+            | TabPage::CategoryFeed { videos, .. } = &mut tab.page
+            {
+                lock_db(&self.db).annotate_progress(videos);
+            }
+            if let TabPage::Channel { title, .. } = &tab.page {
+                tab.title = title.clone();
+            }
+        }
         let tab_id = tab.id;
 
         if tab_idx == self.active_tab_idx {
@@ -666,6 +745,10 @@ impl YoutubeBrowserApp {
             if let Ok(notes) = guard.list_video_notes(video_id) {
                 self.notes_cache.insert(video_id.clone(), notes);
             }
+        }
+
+        if restored {
+            return;
         }
 
         // 即座に返せるローカルページ (MediaPlayerPlaylists)
@@ -711,9 +794,20 @@ impl YoutubeBrowserApp {
                     .map_err(|e| e.to_string()),
 
                 NavTarget::CategoryFeed { path } => {
-                    category_feed::fetch(&client, &members).map(|(mut videos, failed)| {
+                    category_feed::fetch(&members).map(|(mut videos, failed)| {
                         lock_db(&db).annotate_progress(&mut videos);
-                        PagePayload::CategoryFeed { path, videos, channels: members.len(), failed }
+                        let channels = members.len();
+                        // 長さの取得は後回しにして、先に一覧を出す
+                        let early = PagePayload::CategoryFeed {
+                            path: path.clone(),
+                            videos: videos.clone(),
+                            channels,
+                            failed,
+                            partial: true,
+                        };
+                        let _ = tx.send(BgEvent::PageLoaded { tab_id, seq, result: Ok(early) });
+                        category_feed::fill_durations(&client, &mut videos);
+                        PagePayload::CategoryFeed { path, videos, channels, failed, partial: false }
                     })
                 }
 
@@ -963,6 +1057,10 @@ impl YoutubeBrowserApp {
                 .get_resume_position(video_id)
                 .map(|s| s as f64)
         });
+        if let Some(timing) = &mut self.play_timing {
+            timing.ready_ms = Some(timing.clicked.elapsed().as_millis());
+            timing.from = start.unwrap_or(0.0).max(0.0);
+        }
         if let Some(q) = picked {
             self.current_quality = q.height;
             self.player.load_stream(
@@ -1019,13 +1117,19 @@ impl YoutubeBrowserApp {
         self.stream_inflight.insert(vid.clone());
         let resolver = self.stream_resolver.clone();
         let tx = self.bg_tx.clone();
+        let height = self.settings.preferred_quality_height;
         std::thread::spawn(move || {
             let result = resolver.resolve(&vid);
+            let stream = result.as_ref().ok().cloned();
             let _ = tx.send(BgEvent::StreamResolved {
                 video_id: vid,
                 seq: 0,
                 result,
             });
+            // 結果を渡してから温める（待たせない）
+            if let Some(stream) = stream {
+                resolver.warm(&stream, height);
+            }
         });
     }
 
@@ -1068,6 +1172,11 @@ impl YoutubeBrowserApp {
         // 取得を待つあいだ、前の動画が鳴り続けないようにする。
         self.player.stop();
         self.playback_started_sent = false;
+        self.play_timing = Some(PlayTiming { clicked: Instant::now(), ready_ms: None, from: 0.0 });
+        playback_log::write(
+            &self.data_dir,
+            &format!("{video_id} 再生の指示 / 先読み {}", if self.stream_cache.contains_key(&video_id) { "済み" } else { "なし" }),
+        );
         self.last_progress_saved_at = Instant::now();
         self.last_watchtime_ping_at = Instant::now();
 
@@ -1214,6 +1323,7 @@ impl YoutubeBrowserApp {
                     if tab.load_seq != seq {
                         continue;
                     }
+                    let mut cacheable_now = true;
                     match result {
                         Ok(payload) => match payload {
                             PagePayload::Home(f) => {
@@ -1243,7 +1353,8 @@ impl YoutubeBrowserApp {
                                     error: None,
                                 };
                             }
-                            PagePayload::CategoryFeed { path, videos, channels, failed } => {
+                            PagePayload::CategoryFeed { path, videos, channels, failed, partial } => {
+                                cacheable_now = !partial;
                                 tab.title = NavTarget::CategoryFeed { path: path.clone() }.default_title();
                                 tab.page = TabPage::CategoryFeed {
                                     path,
@@ -1443,6 +1554,13 @@ impl YoutubeBrowserApp {
                             tab.page.set_error(Some(e));
                         }
                     }
+                    // 途中の処理で self を使うので、タブは引き直す
+                    if cacheable_now
+                        && let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id)
+                    {
+                        let members = member_ids(&self.subscribed_channels, &tab.current);
+                        self.page_cache.put(&tab.current, members, &tab.page, Instant::now());
+                    }
                 }
 
                 BgEvent::ContinuationLoaded {
@@ -1560,6 +1678,8 @@ impl YoutubeBrowserApp {
                             } else {
                                 self.tabs[tab_idx].empty_continuation_streak = 0;
                             }
+                            let tab = &self.tabs[tab_idx];
+                            self.page_cache.update(&tab.current, &tab.page);
                         }
                         Err(e) => {
                             let failed_tok = self.tabs[tab_idx]
@@ -1723,6 +1843,7 @@ impl YoutubeBrowserApp {
                                 self.auth_epoch += 1;
                                 self.keep_alive = KeepAlive::just_logged_in(Instant::now());
                                 self.session = sess.clone();
+                                self.page_cache.clear();
                                 self.innertube.update_session(sess);
                                 self.stream_cache.clear();
                                 // 別のアカウントに切り替えた場合に備え、前の一覧と保存先は忘れる
@@ -1748,7 +1869,9 @@ impl YoutubeBrowserApp {
                         Err(e) => self.show_toast(format!("モデルを読み込めません: {e}"), true),
                     }
                 }
-                BgEvent::SubscriptionChanged { channel_id, subscribe, result } => match result {
+                BgEvent::SubscriptionChanged { channel_id, subscribe, result } => {
+                    self.page_cache.clear();
+                    match result {
                     Ok(()) => {
                         if subscribe {
                             self.unsubscribed.remove(&channel_id);
@@ -1773,7 +1896,8 @@ impl YoutubeBrowserApp {
                         self.mark_subscribed(&channel_id, !subscribe);
                         self.show_toast(e, true);
                     }
-                },
+                }
+                }
                 BgEvent::AiTested(res) => {
                     self.ai_test_running = false;
                     match res {
@@ -1799,6 +1923,7 @@ impl YoutubeBrowserApp {
                                 continue;
                             }
                             self.session = sess.clone();
+                            self.page_cache.clear();
                             self.innertube.update_session(sess);
                             if was_rejected {
                                 self.stream_cache.clear();
@@ -1937,6 +2062,21 @@ impl YoutubeBrowserApp {
                     d.cpn.clone(),
                 )
             });
+
+        if let Some((open_ms, show_ms)) = self.player.take_startup()
+            && let Some(timing) = self.play_timing.take()
+        {
+            let line = format!(
+                "{vid} 合計 {}ms / 取得 {}ms / mpv が開くまで {open_ms}ms / 映像が動くまで {show_ms}ms / {}p / 開始位置 {:.0}秒 / デコード {} / 字幕 {}",
+                timing.clicked.elapsed().as_millis(),
+                timing.ready_ms.unwrap_or(0),
+                self.current_quality,
+                timing.from,
+                self.player.decoder(),
+                if self.subtitles_on { "あり" } else { "なし" },
+            );
+            playback_log::write(&self.data_dir, &line);
+        }
 
         // 再生開始報告 (Google視聴履歴・途中再生の同期)
         if !self.playback_started_sent
@@ -2105,6 +2245,7 @@ impl YoutubeBrowserApp {
         let reload =
             ctx.input(|i| i.key_pressed(Key::F5) || (i.modifiers.ctrl && i.key_pressed(Key::R)));
         if reload {
+            self.page_cache.clear();
             let cur = self.tabs[self.active_tab_idx].current.clone();
             self.load_tab_target(self.active_tab_idx, cur, false);
         }
@@ -2282,6 +2423,7 @@ impl YoutubeBrowserApp {
                 }
             }
             UiAction::Reload => {
+                self.page_cache.clear();
                 let cur = self.tabs[self.active_tab_idx].current.clone();
                 self.load_tab_target(self.active_tab_idx, cur, false);
             }
@@ -2757,6 +2899,7 @@ impl YoutubeBrowserApp {
                 let removed = clear_session(&self.data_dir);
                 self.session = AuthSession::default();
                 self.account_profile = AccountProfile::default();
+                self.page_cache.clear();
                 self.innertube.update_session(self.session.clone());
                 self.stream_cache.clear();
                 // 別のアカウントに前の一覧を見せない
@@ -2781,6 +2924,8 @@ impl YoutubeBrowserApp {
                 }
             }
             UiAction::SaveSettings => {
+                // 設定画面を開いている間に切り替えたツリーの状態は残す
+                self.settings_draft.tree_open = self.settings.tree_open.clone();
                 self.settings = self.settings_draft.clone();
                 self.settings.scroll_speed = self.settings.clamped_scroll_speed();
                 self.settings_draft.scroll_speed = self.settings.scroll_speed;
@@ -3660,6 +3805,11 @@ impl YoutubeBrowserApp {
                     }
                     ui.add_space(4.0);
 
+                    let mut tree = TreeState {
+                        open: std::mem::take(&mut self.settings.tree_open),
+                        changed: false,
+                    };
+
                     let needle = self.sidebar_channel_filter.trim().to_lowercase();
                     let mut open_cat_editor: Option<(String, String, String)> = None;
 
@@ -3693,14 +3843,13 @@ impl YoutubeBrowserApp {
                             })
                             .collect();
                         if !pinned_list.is_empty() {
-                            egui::CollapsingHeader::new(
+                            let header = egui::CollapsingHeader::new(
                                 RichText::new(format!("★ お気に入り ({})", pinned_list.len()))
                                     .strong()
                                     .size(12.0),
                             )
-                            .id_salt("sb_group_pinned")
-                            .default_open(true)
-                            .show(ui, |ui| {
+                            .id_salt("sb_group_pinned");
+                            tree.header(ui, header, FAVORITES_KEY, true, false, |ui, _| {
                                 for ch in pinned_list {
                                     render_ch_row(ui, ch, actions, &mut open_cat_editor);
                                 }
@@ -3725,20 +3874,18 @@ impl YoutubeBrowserApp {
                             &channel_sort::tree(entries),
                             !needle.is_empty() || self.sidebar_selected_category.is_some(),
                             &mut show_videos,
+                            &mut tree,
                             &mut |ui, ch| render_ch_row(ui, ch, actions, &mut open_cat_editor),
                         );
 
                         if !uncategorized.is_empty() {
-                            let mut hdr = egui::CollapsingHeader::new(
+                            let header = egui::CollapsingHeader::new(
                                 RichText::new(format!("未分類 ({})", uncategorized.len()))
                                     .size(12.0)
                                     .color(TEXT_SECONDARY),
                             )
                             .id_salt(("sb_group_uncat", !needle.is_empty()));
-                            if !needle.is_empty() {
-                                hdr = hdr.open(Some(true));
-                            }
-                            hdr.show(ui, |ui| {
+                            tree.header(ui, header, "", false, !needle.is_empty(), |ui, _| {
                                 if ui.small_button("▶ 動画を一覧").clicked() {
                                     show_videos = Some(String::new());
                                 }
@@ -3756,6 +3903,10 @@ impl YoutubeBrowserApp {
                         }
                     }
 
+                    self.settings.tree_open = tree.open;
+                    if tree.changed {
+                        let _ = lock_db(&self.db).save_settings(&self.settings);
+                    }
                     if let Some(path) = show_videos {
                         actions.push(UiAction::NavigateCurrent(NavTarget::CategoryFeed { path }));
                     }
@@ -5255,6 +5406,16 @@ fn channel_row(
     });
 }
 
+/// 区分の新着なら、対象のチャンネル ID。区分の中身が変わったら読み直すために使う。
+fn member_ids(channels: &[ChannelSummary], target: &NavTarget) -> Vec<String> {
+    match target {
+        NavTarget::CategoryFeed { path } => {
+            category_feed::members(channels, path).into_iter().map(|c| c.channel_id).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// 星を付けたチャンネル（お気に入り）と、外した直後で残しているもの。
 fn favorites<'a>(
     channels: &'a [ChannelSummary],
@@ -6001,6 +6162,52 @@ mod tests {
         assert_eq!(pinned_of(&all, "b"), Some(true));
         assert_eq!(pinned_of(&all, "a"), Some(false));
         assert_eq!(pinned_of(&all, "x"), None);
+    }
+
+    #[test]
+    fn tree_state_survives_a_restart() {
+        let click = |state: &mut TreeState, ctx: &egui::Context, events: Vec<egui::Event>| {
+            let mut shown = (egui::Rect::NOTHING, false);
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                let header = egui::CollapsingHeader::new("音楽").id_salt("k");
+                let start = ui.cursor().min;
+                state.header(ui, header, "音楽", true, false, |_, _| shown.1 = true);
+                shown.0 = egui::Rect::from_min_size(start, egui::vec2(60.0, 16.0));
+            });
+            output.textures_delta.clear();
+            shown
+        };
+        let ctx = egui::Context::default();
+        let mut state = TreeState { open: Default::default(), changed: false };
+        let (rect, open) = click(&mut state, &ctx, Vec::new());
+        assert!(open && !state.changed);
+        let pos = rect.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        click(&mut state, &ctx, vec![egui::Event::PointerMoved(pos), press(true)]);
+        click(&mut state, &ctx, vec![press(false)]);
+        assert!(state.changed);
+        assert_eq!(state.open.get("音楽"), Some(&false));
+        // 再起動（新しい画面）でも閉じたまま
+        let mut restored = TreeState { open: state.open.clone(), changed: false };
+        assert!(!click(&mut restored, &egui::Context::default(), Vec::new()).1);
+    }
+
+    #[test]
+    fn background_results_ask_for_a_repaint() {
+        let ctx = egui::Context::default();
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        ctx.set_request_repaint_callback(move |_| flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        let (tx, rx) = channel();
+        BgSender { tx, ctx }.send(BgEvent::AiTested(Ok(()))).ok().unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

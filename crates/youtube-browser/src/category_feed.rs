@@ -106,7 +106,7 @@ fn copy_durations(videos: &mut [VideoSummary], from: &[VideoSummary]) {
 
 /// 公開フィードには長さが無いので、出すチャンネルごとにアップロード一覧を1回読んで補う。
 /// 読めなかった分は空のまま。
-fn fill_durations(client: &InnerTubeClient, videos: &mut [VideoSummary]) {
+pub fn fill_durations(client: &InnerTubeClient, videos: &mut [VideoSummary]) {
     let lists: Vec<String> = videos
         .iter()
         .map(|v| v.channel_id.as_str())
@@ -123,8 +123,8 @@ fn fill_durations(client: &InnerTubeClient, videos: &mut [VideoSummary]) {
     copy_durations(videos, &found.into_inner().unwrap_or_else(|e| e.into_inner()));
 }
 
-/// 新しい順の動画と、読み込めなかったチャンネルの数。
-pub fn fetch(client: &InnerTubeClient, channels: &[ChannelSummary]) -> Result<(Vec<VideoSummary>, usize), String> {
+/// 新しい順の動画と、読み込めなかったチャンネルの数。長さは `fill_durations` で足す。
+pub fn fetch(channels: &[ChannelSummary]) -> Result<(Vec<VideoSummary>, usize), String> {
     let http = Client::builder().timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
     let now = Utc::now();
     let failed = AtomicUsize::new(0);
@@ -144,9 +144,7 @@ pub fn fetch(client: &InnerTubeClient, channels: &[ChannelSummary]) -> Result<(V
     }
     let mut found = found.into_inner().unwrap_or_else(|e| e.into_inner());
     found.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut videos: Vec<VideoSummary> = found.into_iter().take(LIMIT).map(|(_, v)| v).collect();
-    fill_durations(client, &mut videos);
-    Ok((videos, failed))
+    Ok((found.into_iter().take(LIMIT).map(|(_, v)| v).collect(), failed))
 }
 
 #[cfg(test)]
@@ -196,7 +194,8 @@ mod tests {
     fn live_feed_has_durations() {
         let ch = ChannelSummary { channel_id: "UC_x5XG1OV2P6uZZ5FSM9Ttw".into(), ..Default::default() };
         let client = InnerTubeClient::new(Default::default());
-        let (videos, failed) = fetch(&client, &[ch]).unwrap();
+        let (mut videos, failed) = fetch(&[ch]).unwrap();
+        fill_durations(&client, &mut videos);
         let with = videos.iter().filter(|v| !v.duration.is_empty()).count();
         println!("videos={} with_duration={with} failed={failed}", videos.len());
         for v in &videos {

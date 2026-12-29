@@ -311,10 +311,31 @@ impl FastStreamResolver {
         }
     }
 
+    /// 映像と音声の先頭を少しだけ読んで捨てる（先読み用）。配信元が初めて出す動画は、
+    /// 開くのに 0.6〜1.9 秒かかるが、一度読まれていると 0.2 秒ほどになる。
+    pub fn warm(&self, stream: &ResolvedStream, preferred_height: u32) {
+        let Some(q) = stream.pick_quality(preferred_height) else {
+            return;
+        };
+        let Ok(http) = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(10)).build() else {
+            return;
+        };
+        std::thread::scope(|scope| {
+            for url in [Some(&q.video_url), q.audio_url.as_ref()].into_iter().flatten() {
+                let http = &http;
+                scope.spawn(move || {
+                    let _ = http.get(url).header("Range", "bytes=0-262143").send().and_then(|r| r.bytes());
+                });
+            }
+        });
+    }
+
     pub fn resolve(&self, video_id: &str) -> Result<ResolvedStream, String> {
         // 1. 高速ダイレクト経路 (InnerTube API + 常駐 Node yt_dlp_ejs ワーカー)
-        if let Ok(stream) = self.resolve_via_innertube(video_id) {
-            return Ok(stream);
+        match self.resolve_via_innertube(video_id) {
+            Ok(stream) => return Ok(stream),
+            // yt-dlp は数秒かかるので、落ちた理由を残す
+            Err(e) => crate::playback_log::write(&self.data_dir, &format!("{video_id} yt-dlp へ切替: {e}")),
         }
 
         // 2. フォールバック (--onedir yt-dlp + cache-dir)

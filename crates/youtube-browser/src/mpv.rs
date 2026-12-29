@@ -12,6 +12,7 @@ use crate::win::find_companion_file;
 const MPV_FORMAT_NONE: c_int = 0;
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_INT64: c_int = 4;
+const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
 const MPV_EVENT_NONE: c_int = 0;
@@ -108,6 +109,7 @@ struct MpvApi {
     create: FnMpvCreate,
     initialize: FnMpvInitialize,
     terminate_destroy: FnMpvTerminateDestroy,
+    free: unsafe extern "C" fn(*mut c_void),
     set_option_string: FnMpvSetOptionString,
     command: FnMpvCommand,
     set_property: FnMpvSetProperty,
@@ -140,6 +142,9 @@ impl MpvApi {
                 .map_err(|e| e.to_string())?;
             let terminate_destroy = *lib
                 .get::<FnMpvTerminateDestroy>(b"mpv_terminate_destroy\0")
+                .map_err(|e| e.to_string())?;
+            let free = *lib
+                .get::<unsafe extern "C" fn(*mut c_void)>(b"mpv_free\0")
                 .map_err(|e| e.to_string())?;
             let set_option_string = *lib
                 .get::<FnMpvSetOptionString>(b"mpv_set_option_string\0")
@@ -183,6 +188,7 @@ impl MpvApi {
                 create,
                 initialize,
                 terminate_destroy,
+                free,
                 set_option_string,
                 command,
                 set_property,
@@ -256,6 +262,10 @@ struct PollCache {
     loaded_sub_urls: std::collections::HashSet<String>,
     /// 直前に見た `eof-reached`。立ち上がりを終了とみなす。
     eof_reached: bool,
+    /// loadfile を指示した時刻と、ファイルが開けるまでの時間。
+    opening: Option<(Instant, Option<u128>)>,
+    /// 直近の開始にかかった時間（開くまで, 映像が動くまで）。ミリ秒。
+    startup: Option<(u128, u128)>,
 }
 
 impl Default for PollCache {
@@ -272,6 +282,8 @@ impl Default for PollCache {
             observing: false,
             loaded_sub_urls: std::collections::HashSet::new(),
             eof_reached: false,
+            opening: None,
+            startup: None,
         }
     }
 }
@@ -333,7 +345,8 @@ impl MpvPlayer {
             }
 
             set_opt_str(&api, handle, "vo", "libmpv");
-            set_opt_str(&api, handle, "hwdec", "auto-safe");
+            // auto-safe が選ぶ d3d11va-copy は開始のたびに 0.3〜0.7 秒かかるので、NVIDIA では nvdec を先に使う
+            set_opt_str(&api, handle, "hwdec", "nvdec,nvdec-copy,auto-safe");
             set_opt_str(&api, handle, "opengl-pbo", "yes");
             set_opt_str(&api, handle, "video-timing-offset", "0");
             set_opt_str(&api, handle, "keep-open", "yes");
@@ -476,6 +489,8 @@ impl MpvPlayer {
 
         run_command(&core.api, core.handle, &["loadfile", video_url, "replace"]);
         if let Ok(mut cache) = core.poll_cache.lock() {
+            cache.opening = Some((Instant::now(), None));
+            cache.startup = None;
             cache.status.position_secs = start_secs.unwrap_or(0.0).max(0.0);
             cache.status.ended_eof = false;
             cache.eof_reached = false;
@@ -487,6 +502,30 @@ impl MpvPlayer {
             cache.dirty = true;
         }
         self.set_paused(false);
+    }
+
+    /// いま使っている映像デコードの方式（ソフトなら "no"）。
+    pub fn decoder(&self) -> String {
+        let Some(core) = &self.core else {
+            return String::new();
+        };
+        let mut value: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            (core.api.get_property)(
+                core.handle,
+                c"hwdec-current".as_ptr(),
+                MPV_FORMAT_STRING,
+                &mut value as *mut _ as *mut c_void,
+            )
+        };
+        if rc < 0 || value.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let text = CStr::from_ptr(value).to_string_lossy().into_owned();
+            (core.api.free)(value.cast());
+            text
+        }
     }
 
     pub fn stop(&self) {
@@ -614,6 +653,11 @@ impl MpvPlayer {
         std::thread::spawn(move || run_command(&core.api, core.handle, &["sub-add", &url, "select"]));
     }
 
+    /// 直近の `load_stream` で映像が動き出していれば、かかった時間を一度だけ返す。
+    pub fn take_startup(&self) -> Option<(u128, u128)> {
+        self.core.as_ref()?.poll_cache.lock().ok()?.startup.take()
+    }
+
     pub fn poll_status(&self) -> PlayerStatus {
         let Some(core) = &self.core else {
             return PlayerStatus::default();
@@ -647,8 +691,17 @@ impl MpvPlayer {
                     saw_file_loaded = true;
                     saw_reconfig = true;
                     cache.status.last_error = None;
+                    if let Some((since, opened)) = &mut cache.opening {
+                        *opened = Some(since.elapsed().as_millis());
+                    }
                 } else if id == MPV_EVENT_SEEK || id == MPV_EVENT_PLAYBACK_RESTART {
                     saw_reconfig = true;
+                    if id == MPV_EVENT_PLAYBACK_RESTART
+                        && let Some((since, Some(opened))) = cache.opening
+                    {
+                        cache.startup = Some((opened, since.elapsed().as_millis()));
+                        cache.opening = None;
+                    }
                 } else if id == MPV_EVENT_END_FILE && !(*ev).data.is_null() {
                     let end = &*((*ev).data as *const MpvEventEndFile);
                     // MPV_END_FILE_REASON_EOF == 0, ERROR == 4

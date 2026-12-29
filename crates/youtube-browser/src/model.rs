@@ -802,6 +802,8 @@ pub struct AppSettings {
     pub sidebar_open: bool,
     #[serde(default)]
     pub left_tab: LeftTab,
+    /// 左ペインのツリーで、開閉を切り替えた見出し（区分のパス → 開いているか）。
+    pub tree_open: std::collections::BTreeMap<String, bool>,
     #[serde(default)]
     pub write_method: WriteMethod,
     pub theater_mode: bool,
@@ -848,6 +850,7 @@ impl Default for AppSettings {
             media_player_dir: String::new(),
             sidebar_open: true,
             left_tab: LeftTab::default(),
+            tree_open: Default::default(),
             write_method: WriteMethod::default(),
             theater_mode: false,
             muted: false,

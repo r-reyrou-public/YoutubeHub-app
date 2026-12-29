@@ -8,7 +8,7 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 const MAX_CACHED_TEXTURES: usize = 300;
 const MAX_FAILED_CACHE: usize = 512;
 const FAILED_RETRY_TTL: Duration = Duration::from_secs(60);
-const WORKER_THREADS: usize = 4;
+const WORKER_THREADS: usize = 8;
 
 struct LoadedImage {
     url: String,
@@ -35,15 +35,18 @@ impl ThumbnailCache {
         let (res_tx, res_rx) = channel::<LoadedImage>();
         let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(req_rx));
 
+        // 1つを共有して、接続を使い回す
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
         for _ in 0..WORKER_THREADS {
+            let client = client.clone();
             let rx = shared_rx.clone();
             let tx = res_tx.clone();
             let egui_ctx = ctx.clone();
             std::thread::spawn(move || {
-                let client = reqwest::blocking::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .build()
-                    .unwrap();
                 loop {
                     let url = {
                         let Ok(guard) = rx.lock() else { break };

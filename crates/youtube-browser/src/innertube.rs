@@ -729,7 +729,13 @@ impl InnerTubeClient {
             details.view_count_text = extract_text(
                 primary.pointer("/viewCount/videoViewCountRenderer/viewCount"),
             );
-            details.published_text = extract_text(primary.get("dateText"));
+            // 日時まで分かるのは player の応答だけ。無ければ画面の日付をそのまま出す。
+            details.published_text = player_val
+                .as_ref()
+                .and_then(|p| p.pointer("/microformat/playerMicroformatRenderer/publishDate"))
+                .and_then(|v| v.as_str())
+                .and_then(|iso| publish_date_time(iso, &chrono::Local))
+                .unwrap_or_else(|| extract_text(primary.get("dateText")));
             if let Some(seg_like) = find_first_object(primary, "segmentedLikeDislikeButtonViewModel") {
                 if let Some(toggle) = find_first_object(seg_like, "likeButtonViewModel") {
                     let status = toggle
@@ -2008,6 +2014,15 @@ fn find_first_object<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
     None
 }
 
+/// `2005-04-23T20:31:52-07:00` を、指定の時間帯の「2005/04/24 12:31」にする。日付だけの値は None。
+fn publish_date_time<Tz: chrono::TimeZone>(iso: &str, tz: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let date = chrono::DateTime::parse_from_rfc3339(iso).ok()?;
+    Some(date.with_timezone(tz).format("%Y/%m/%d %H:%M").to_string())
+}
+
 fn extract_text(val: Option<&Value>) -> String {
     let Some(v) = val else {
         return String::new();
@@ -2129,6 +2144,13 @@ mod tests {
                 println!("{tab:?} 続き: videos={} playlists={} posts={}", m.videos.len(), m.playlists.len(), m.posts.len());
             }
         }
+    }
+
+    #[test]
+    fn publish_date_is_shown_to_the_minute() {
+        let jst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        assert_eq!(publish_date_time("2005-04-23T20:31:52-07:00", &jst).as_deref(), Some("2005/04/24 12:31"));
+        assert_eq!(publish_date_time("2005-04-23", &jst), None);
     }
 
     #[test]

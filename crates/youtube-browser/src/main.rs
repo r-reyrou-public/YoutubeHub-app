@@ -14,6 +14,8 @@ mod innertube;
 mod model;
 mod mpv;
 mod overlay;
+mod page_cache;
+mod playback_log;
 mod stream;
 mod ui;
 mod webplaylist;
