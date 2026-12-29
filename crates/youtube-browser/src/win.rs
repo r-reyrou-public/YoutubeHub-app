@@ -281,25 +281,34 @@ mod platform {
         false
     }
 
+    /// 二重起動の受け口になるパイプを作る。使えるのは今のユーザーだけ。
+    fn create_ipc_pipe(name: &[u16]) -> HANDLE {
+        let mut sec = OwnerPipeSecurity::new_current_user();
+        // Windows へはポインターで渡すので、呼び出しが終わるまで変数に持つ
+        let mut attributes = sec.as_mut().map(|s| s.as_attributes());
+        let attributes_ptr = attributes
+            .as_mut()
+            .map(|a| a as *mut SECURITY_ATTRIBUTES as *const SECURITY_ATTRIBUTES);
+        unsafe {
+            CreateNamedPipeW(
+                PCWSTR(name.as_ptr()),
+                PIPE_ACCESS_INBOUND,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                8,
+                4096,
+                4096,
+                0,
+                attributes_ptr,
+            )
+        }
+    }
+
     pub fn start_ipc_server(tx: Sender<IpcCommand>, ctx: egui::Context) {
         std::thread::spawn(move || {
             let wide = to_wide(PIPE_NAME);
             loop {
                 unsafe {
-                    let mut sec = OwnerPipeSecurity::new_current_user();
-                    let sa_ptr = sec
-                        .as_mut()
-                        .map(|s| &mut s.as_attributes() as *mut SECURITY_ATTRIBUTES);
-                    let pipe = CreateNamedPipeW(
-                        PCWSTR(wide.as_ptr()),
-                        PIPE_ACCESS_INBOUND,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                        8,
-                        4096,
-                        4096,
-                        0,
-                        sa_ptr.map(|p| p as *const SECURITY_ATTRIBUTES),
-                    );
+                    let pipe = create_ipc_pipe(&wide);
                     if pipe.is_invalid() {
                         std::thread::sleep(std::time::Duration::from_millis(250));
                         continue;
@@ -525,6 +534,42 @@ mod platform {
     #[allow(dead_code)]
     fn _keep_imports() {
         let _ = FILE_GENERIC_READ;
+    }
+
+    #[cfg(test)]
+    mod pipe_tests {
+        use super::*;
+        use windows::Win32::Security::{
+            DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, GetSecurityDescriptorDacl,
+        };
+
+        #[test]
+        fn ipc_pipe_is_open_to_the_current_user_only() {
+            let name = to_wide(&format!(r"\\.\pipe\YoutubeHub_test_{}", std::process::id()));
+            let pipe = create_ipc_pipe(&name);
+            assert!(!pipe.is_invalid());
+            let mut buf = [0u64; 128];
+            let mut needed = 0u32;
+            let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr().cast());
+            let mut present = BOOL(0);
+            let mut defaulted = BOOL(0);
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            unsafe {
+                GetKernelObjectSecurity(
+                    pipe,
+                    DACL_SECURITY_INFORMATION.0,
+                    Some(sd),
+                    std::mem::size_of_val(&buf) as u32,
+                    &mut needed,
+                )
+                .unwrap();
+                GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted).unwrap();
+                assert!(present.as_bool() && !dacl.is_null());
+                // 既定の権限（管理者や全員の読み取りなどで複数件）ではなく、指定した1件だけ
+                assert_eq!((*dacl).AceCount, 1);
+                let _ = CloseHandle(pipe);
+            }
+        }
     }
 
     #[cfg(test)]
