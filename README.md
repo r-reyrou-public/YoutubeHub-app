@@ -1,6 +1,6 @@
 # YouTube Hub
 
-現行バージョン: **0.9.2**（[変更履歴](CHANGELOG.md)）
+現行バージョン: **0.9.3**（[変更履歴](CHANGELOG.md)）
 
 YouTube Browser と YouTube Playlist Player を1つにまとめるアプリです（統合中。仕様は `specs/001-merge-playlist-player/`）。
 プレイリストの共通部分は `crates/playlist-core` にあります。

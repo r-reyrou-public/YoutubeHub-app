@@ -6,7 +6,9 @@ use crate::model::{
 };
 use crate::mpv::{MpvPlayer, PlayerStatus};
 use crate::stream::ResolvedStream;
-use crate::ui::player_overlay::{PlayerPrefs, controls_visible, draw_controls, draw_creator_overlays};
+use crate::ui::player_overlay::{
+    PlayerPrefs, controls_visible, draw_back_mark, draw_controls, draw_creator_overlays,
+};
 use crate::ui::theme::{ACCENT_BLUE, BG_CARD, BG_HOVER, BG_SURFACE, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY, YT_RED};
 use crate::ui::thumbnails::ThumbnailCache;
 
@@ -84,6 +86,7 @@ pub enum UiAction {
     PlayerToggleFullscreen,
     PlayerToggleMiniMode,
     PlayerStop,
+    BackToList,
     FocusWatchTab,
     OpenUrlExternal(String),
     StartGoogleLogin,
@@ -822,6 +825,7 @@ pub fn render_watch_page(
             subtitles_on,
             theater_mode,
             fullscreen_mode,
+            true,
             overlays,
             &prefs,
             thumbs,
@@ -844,6 +848,7 @@ pub fn render_watch_page(
             subtitles_on,
             theater_mode,
             fullscreen_mode,
+            true,
             overlays,
             &prefs,
             thumbs,
@@ -882,6 +887,7 @@ pub fn render_watch_page(
                             subtitles_on,
                             theater_mode,
                             fullscreen_mode,
+                            true,
                             overlays,
                             &prefs,
                             thumbs,
@@ -975,6 +981,7 @@ pub fn render_player_box(
     subtitles_on: bool,
     theater_mode: bool,
     fullscreen_mode: bool,
+    back_mark: bool,
     overlays: Option<(&crate::overlay::Overlays, bool)>,
     prefs: &PlayerPrefs,
     thumbs: &mut ThumbnailCache,
@@ -1020,6 +1027,9 @@ pub fn render_player_box(
         let controls = controls_visible(ui, video_rect, status.paused, menu_open);
         if ready && prefs.creator_overlays && let Some((overlays, subscribed)) = overlays {
             draw_creator_overlays(ui, video_rect, overlays, status, subscribed, controls, thumbs, actions);
+        }
+        if controls && back_mark {
+            draw_back_mark(ui, video_rect, actions);
         }
         if controls {
             draw_controls(

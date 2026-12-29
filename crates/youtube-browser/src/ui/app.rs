@@ -2416,6 +2416,15 @@ impl YoutubeBrowserApp {
                     self.stop_playback_if_home();
                 }
             }
+            UiAction::BackToList => {
+                if self.fullscreen_mode {
+                    self.fullscreen_mode = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+                let list = self.tabs[self.active_tab_idx].back_to_list();
+                self.load_tab_target(self.active_tab_idx, list, false);
+                self.stop_playback();
+            }
             UiAction::GoForward => {
                 if let Some(next) = self.tabs[self.active_tab_idx].go_forward() {
                     self.load_tab_target(self.active_tab_idx, next, false);
@@ -4807,6 +4816,7 @@ impl YoutubeBrowserApp {
                             self.stream_loading,
                             self.current_quality,
                             self.subtitles_on,
+                            false,
                             false,
                             false,
                             None,

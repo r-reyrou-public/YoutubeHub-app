@@ -668,6 +668,20 @@ impl BrowserTab {
         Some(prev)
     }
 
+    /// 動画の画面を飛ばして、一つ前の一覧まで戻る。一覧を見ていなければホームを開く。
+    pub fn back_to_list(&mut self) -> NavTarget {
+        while let Some(prev) = self.go_back() {
+            if !matches!(prev, NavTarget::Watch { .. }) {
+                return prev;
+            }
+        }
+        self.push_target(NavTarget::Home {
+            category_params: None,
+            category_title: None,
+        });
+        self.current.clone()
+    }
+
     pub fn go_forward(&mut self) -> Option<NavTarget> {
         let next = self.forward_stack.pop()?;
         self.back_stack.push(self.current.clone());
@@ -1111,6 +1125,20 @@ pub fn is_valid_video_id(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_to_list_skips_the_videos() {
+        let watch = |id: &str| NavTarget::Watch { video_id: id.into(), start_secs: None };
+        let list = NavTarget::Playlist { playlist_id: "PL".into(), title: String::new() };
+        let mut tab = BrowserTab::new(1, list.clone());
+        tab.push_target(watch("a"));
+        tab.push_target(watch("b"));
+        assert_eq!(tab.back_to_list(), list);
+
+        // 動画を直接開いたタブは、ホームへ。
+        let mut tab = BrowserTab::new(2, watch("a"));
+        assert!(matches!(tab.back_to_list(), NavTarget::Home { .. }));
+    }
 
     #[test]
     fn parse_various_inputs() {

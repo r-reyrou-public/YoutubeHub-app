@@ -18,6 +18,11 @@ const SHOW_SECS: f64 = 3.0;
 /// 下の操作部分の高さ。
 const BAR_H: f32 = 64.0;
 
+/// 左上の「一覧に戻る」マークの場所。
+fn back_mark_rect(video: Rect) -> Rect {
+    Rect::from_min_size(video.min + vec2(8.0, 8.0), vec2(96.0, 28.0))
+}
+
 /// 字幕の色（表示名, mpv の色）。
 pub const CAPTION_COLORS: [(&str, &str); 4] = [
     ("白", "#FFFFFF"),
@@ -73,7 +78,8 @@ pub fn controls_visible(ui: &Ui, video: Rect, paused: bool, menu_open: bool) -> 
     let (pos, down, now) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_down(), i.time));
     let inside = pos.filter(|p| video.contains(*p));
     let bar = Rect::from_min_max(pos2(video.left(), video.bottom() - BAR_H), video.max);
-    if inside.is_some_and(|p| Some(p) != last || down || bar.contains(p)) {
+    let on_controls = |p: Pos2| bar.contains(p) || back_mark_rect(video).contains(p);
+    if inside.is_some_and(|p| Some(p) != last || down || on_controls(p)) {
         shown_at = Some(now);
     }
     ui.data_mut(|d| d.insert_temp(id, (inside, shown_at)));
@@ -277,6 +283,28 @@ pub fn draw_creator_overlays(
         {
             open_target(ui, &Target::Channel(mark.channel_id.clone()), actions);
         }
+    }
+}
+
+/// 映像の左上に重ねる、一つ前の一覧へ戻るマーク。
+pub fn draw_back_mark(ui: &mut Ui, video: Rect, actions: &mut Vec<UiAction>) {
+    let rect = back_mark_rect(video);
+    let resp = ui
+        .interact(rect, ui.id().with("back_to_list"), Sense::click())
+        .on_hover_text("一覧に戻る")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let alpha = if resp.hovered() { 230 } else { 160 };
+    ui.painter()
+        .rect_filled(rect, 6.0, Color32::from_black_alpha(alpha));
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "▶ YouTube",
+        FontId::proportional(15.0),
+        YT_RED,
+    );
+    if resp.clicked() {
+        actions.push(UiAction::BackToList);
     }
 }
 
@@ -541,6 +569,38 @@ mod tests {
         shown
     }
 
+    /// マークを描いた画面で、左上を押して離し、出た操作を返す。
+    fn click_at(at: Pos2) -> Vec<UiAction> {
+        let ctx = egui::Context::default();
+        let video = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut actions = Vec::new();
+        for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.interact(video, ui.id().with("video"), Sense::click());
+                draw_back_mark(ui, video, &mut actions);
+            });
+            out.textures_delta.clear();
+        }
+        actions
+    }
+
+    #[test]
+    fn mark_at_the_top_left_goes_back_to_the_list() {
+        assert!(matches!(click_at(pos2(30.0, 20.0))[..], [UiAction::BackToList]));
+        assert!(click_at(pos2(300.0, 200.0)).is_empty());
+    }
+
     #[test]
     fn controls_come_back_every_time_the_pointer_moves_over_the_video() {
         let ctx = egui::Context::default();
@@ -556,5 +616,8 @@ mod tests {
         // 操作の上に置いたままなら消えない。
         assert!(frame(&ctx, 41.0, Some(pos2(100.0, 340.0)), false));
         assert!(frame(&ctx, 60.0, None, false));
+        // 左上のマークの上に置いたままでも消えない。
+        assert!(frame(&ctx, 80.0, Some(pos2(30.0, 20.0)), false));
+        assert!(frame(&ctx, 90.0, None, false));
     }
 }
