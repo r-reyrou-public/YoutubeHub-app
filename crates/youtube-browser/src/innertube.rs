@@ -712,6 +712,14 @@ impl InnerTubeClient {
                     details.thumbnail_url = thumb;
                 }
             }
+            // 高評価の数は、画面用の応答に無いことがある。低評価の数は YouTube が公開していない。
+            if let Some(likes) = p
+                .pointer("/microformat/playerMicroformatRenderer/likeCount")
+                .and_then(|v| v.as_str())
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                details.like_count_text = short_count(likes);
+            }
             details.playback_tracking_url = p
                 .pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl")
                 .and_then(|v| v.as_str())
@@ -2023,6 +2031,21 @@ where
     Some(date.with_timezone(tz).format("%Y/%m/%d %H:%M").to_string())
 }
 
+/// YouTube の画面と同じ書き方（9999 / 1.2万 / 2021万 / 1.5億）。端数は切り捨て。
+fn short_count(n: u64) -> String {
+    let (unit, name) = match n {
+        0..10_000 => return n.to_string(),
+        10_000..100_000_000 => (10_000, "万"),
+        _ => (100_000_000, "億"),
+    };
+    let (whole, tenth) = (n / unit, n % unit * 10 / unit);
+    if whole < 10 && tenth > 0 {
+        format!("{whole}.{tenth}{name}")
+    } else {
+        format!("{whole}{name}")
+    }
+}
+
 fn extract_text(val: Option<&Value>) -> String {
     let Some(v) = val else {
         return String::new();
@@ -2151,6 +2174,21 @@ mod tests {
         let jst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
         assert_eq!(publish_date_time("2005-04-23T20:31:52-07:00", &jst).as_deref(), Some("2005/04/24 12:31"));
         assert_eq!(publish_date_time("2005-04-23", &jst), None);
+    }
+
+    #[test]
+    fn like_count_is_shortened_like_youtube() {
+        let shown: Vec<_> = [0, 9_999, 10_000, 12_999, 20_216_549, 100_000_000, 150_000_000].map(short_count).to_vec();
+        assert_eq!(shown, ["0", "9999", "1万", "1.2万", "2021万", "1億", "1.5億"]);
+    }
+
+    /// 実際の YouTube を読むだけの確認（手動: cargo test live_like -- --ignored）
+    #[test]
+    #[ignore]
+    fn live_like_count_is_read() {
+        let d = InnerTubeClient::new(Default::default()).fetch_watch("jNQXAC9IVRw").unwrap();
+        assert!(!d.like_count_text.is_empty(), "高評価の数が空");
+        println!("{}", d.like_count_text);
     }
 
     #[test]
