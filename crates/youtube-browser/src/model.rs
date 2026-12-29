@@ -818,6 +818,9 @@ pub struct AppSettings {
     pub left_tab: LeftTab,
     /// 左ペインのツリーで、開閉を切り替えた見出し（区分のパス → 開いているか）。
     pub tree_open: std::collections::BTreeMap<String, bool>,
+    /// 閉じたときに見ていた動画。次の起動で、続きから開く。
+    #[serde(default)]
+    pub resume_video: String,
     #[serde(default)]
     pub write_method: WriteMethod,
     pub theater_mode: bool,
@@ -865,6 +868,7 @@ impl Default for AppSettings {
             sidebar_open: true,
             left_tab: LeftTab::default(),
             tree_open: Default::default(),
+            resume_video: String::new(),
             write_method: WriteMethod::default(),
             theater_mode: false,
             muted: false,

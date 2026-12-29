@@ -228,20 +228,21 @@ impl BrowserDb {
     }
 
     pub fn get_resume_position(&self, video_id: &str) -> Option<u64> {
-        let row: Option<(i64, i64, i64)> = self
+        // 「見終わった」の印は一度付くと残るので、続きの判定には使わず、今の位置だけで決める。
+        let row: Option<(i64, i64)> = self
             .conn
             .query_row(
-                "SELECT last_position_secs, duration_secs, completed FROM watch_history WHERE video_id = ?1",
+                "SELECT last_position_secs, duration_secs FROM watch_history WHERE video_id = ?1",
                 params![video_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .ok()?;
-        let (pos, dur, completed) = row?;
-        if completed != 0 || pos <= 3 {
+        let (pos, dur) = row?;
+        if pos <= 3 {
             return None;
         }
-        if dur > 0 && pos + 5 >= dur {
+        if dur > 0 && pos + 10 >= dur {
             return None;
         }
         Some(pos as u64)
@@ -965,6 +966,9 @@ mod tests {
         // Near completion clears resume
         db.update_watch_progress("dQw4w9WgXcQ", 195, 200).unwrap();
         assert_eq!(db.get_resume_position("dQw4w9WgXcQ"), None);
+        // 一度見終えた動画を見直している途中なら、そこから続ける。
+        db.update_watch_progress("dQw4w9WgXcQ", 40, 200).unwrap();
+        assert_eq!(db.get_resume_position("dQw4w9WgXcQ"), Some(40));
     }
 
     #[test]

@@ -441,10 +441,9 @@ impl YoutubeBrowserApp {
         let (bg_tx, bg_rx) = channel();
         let bg_tx = BgSender { tx: bg_tx, ctx: cc.egui_ctx.clone() };
 
-        let start_target = initial_nav.unwrap_or(NavTarget::Home {
-            category_params: None,
-            category_title: None,
-        });
+        let mut settings = settings;
+        let resume_video = std::mem::take(&mut settings.resume_video);
+        let start_target = start_target(initial_nav, resume_video);
         let initial_tab = BrowserTab::new(1, start_target.clone());
 
         let window_bounds = load_window_bounds(&data_dir);
@@ -1140,6 +1139,7 @@ impl YoutubeBrowserApp {
         start_secs: Option<f64>,
     ) {
         let from_queue = std::mem::take(&mut self.play_from_queue);
+        self.save_current_position();
         let changed = self.active_video_id.as_deref() != Some(video_id.as_str());
         if drops_queue(changed, from_queue) {
             // 前のリストや、前の動画の関連から作ったキューは使わない。
@@ -1221,7 +1221,22 @@ impl YoutubeBrowserApp {
         });
     }
 
+    /// いま再生している位置を残す。閉じる・止める・別の動画へ移る直前に呼ぶ。
+    fn save_current_position(&self) {
+        if let Some(vid) = &self.active_video_id
+            && !self.incognito_session
+            && position_is_current(self.resolved_stream.is_some(), self.stream_loading)
+        {
+            let _ = lock_db(&self.db).update_watch_progress(
+                vid,
+                self.player_status.position_secs.max(0.0) as u64,
+                self.player_status.duration_secs.max(0.0) as u64,
+            );
+        }
+    }
+
     fn stop_playback(&mut self) {
+        self.save_current_position();
         self.player.stop();
         self.active_video_id = None;
         self.active_watch_tab_id = None;
@@ -6000,20 +6015,40 @@ impl eframe::App for YoutubeBrowserApp {
         if self.settings_dirty {
             self.persist_settings();
         }
-        if let Some(vid) = &self.active_video_id {
-            if !self.incognito_session
-                && position_is_current(self.resolved_stream.is_some(), self.stream_loading)
-            {
-                let _ = lock_db(&self.db).update_watch_progress(
-                    vid,
-                    self.player_status.position_secs.max(0.0) as u64,
-                    self.player_status.duration_secs.max(0.0) as u64,
-                );
-            }
-        }
+        self.save_current_position();
+        self.settings.resume_video = video_to_resume(
+            self.active_video_id.as_deref(),
+            self.incognito_session,
+            self.player_status.position_secs,
+            self.player_status.duration_secs,
+        );
         save_window_bounds(&self.data_dir, self.window_bounds);
         let _ = lock_db(&self.db).save_settings(&self.settings);
         self.player.shutdown(gl);
+    }
+}
+
+/// 起動して最初に開く場所。指定が無ければ、閉じたときに見ていた動画、それも無ければホーム。
+fn start_target(requested: Option<NavTarget>, resume_video: String) -> NavTarget {
+    requested.unwrap_or(if resume_video.is_empty() {
+        NavTarget::Home {
+            category_params: None,
+            category_title: None,
+        }
+    } else {
+        NavTarget::Watch {
+            video_id: resume_video,
+            start_secs: None,
+        }
+    })
+}
+
+/// 次の起動で開き直す動画。非公開の視聴と、見終わった動画は残さない。
+fn video_to_resume(playing: Option<&str>, incognito: bool, position: f64, duration: f64) -> String {
+    let finished = duration > 0.0 && position + 10.0 >= duration;
+    match playing {
+        Some(id) if !incognito && !finished => id.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -6109,6 +6144,18 @@ fn render_load_more_footer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_while_watching_reopens_that_video() {
+        let id = video_to_resume(Some("abc"), false, 50.0, 200.0);
+        assert!(matches!(start_target(None, id), NavTarget::Watch { video_id, .. } if video_id == "abc"));
+        for (playing, incognito, position) in [(None, false, 0.0), (Some("abc"), true, 50.0), (Some("abc"), false, 195.0)] {
+            let id = video_to_resume(playing, incognito, position, 200.0);
+            assert!(matches!(start_target(None, id), NavTarget::Home { .. }));
+        }
+        // 起動時にURLを渡されたら、そちらを開く。
+        assert!(matches!(start_target(Some(NavTarget::History), "abc".into()), NavTarget::History));
+    }
 
     #[test]
     fn category_window_keeps_margins_with_many_categories() {
