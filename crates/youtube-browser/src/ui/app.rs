@@ -9,6 +9,7 @@ use egui::{Align, Color32, CornerRadius, Key, Layout, RichText, Sense, Stroke, V
 
 use crate::ai::{AiClientConfig, categorize_channels, list_models, test_provider};
 use crate::gesture::{self, GestureAction, GestureSettings, GestureStroke};
+use crate::category_feed;
 use crate::channel_sort::{self, STALE};
 use crate::auth::{
     AuthSession, KeepAlive, clear_session, load_session, login_profile_dir, refresh_login,
@@ -52,6 +53,7 @@ use crate::win::{
 enum PagePayload {
     Home(FeedPage),
     Subscriptions(FeedPage),
+    CategoryFeed { path: String, videos: Vec<VideoSummary>, channels: usize, failed: usize },
     LocalHistory(Vec<crate::model::HistoryEntry>),
     RemoteHistory(FeedPage),
     WatchLater {
@@ -143,6 +145,7 @@ fn render_category_nodes<'a>(
     ui: &mut egui::Ui,
     nodes: &[channel_sort::Node<Option<&'a ChannelSummary>>],
     force_open: bool,
+    show_videos: &mut Option<String>,
     row: &mut dyn FnMut(&mut egui::Ui, &'a ChannelSummary),
 ) {
     for node in nodes {
@@ -158,7 +161,10 @@ fn render_category_nodes<'a>(
             header = header.open(Some(true));
         }
         header.show(ui, |ui| {
-            render_category_nodes(ui, &node.children, force_open, row);
+            if ui.small_button("▶ 動画を一覧").clicked() {
+                *show_videos = Some(node.path.clone());
+            }
+            render_category_nodes(ui, &node.children, force_open, show_videos, row);
             for ch in node.items.iter().flatten() {
                 row(ui, ch);
             }
@@ -287,6 +293,8 @@ pub struct YoutubeBrowserApp {
     related_open: bool,
     fullscreen_mode: bool,
     mini_player_pinned: bool,
+    /// 左ペインを開いている間に星を外したチャンネル。行が急に消えないように残す。
+    unstarred_kept: std::collections::HashSet<String>,
     last_progress_saved_at: Instant,
     last_watchtime_ping_at: Instant,
     playback_started_sent: bool,
@@ -456,6 +464,7 @@ impl YoutubeBrowserApp {
             related_open: false,
             fullscreen_mode: false,
             mini_player_pinned: false,
+            unstarred_kept: Default::default(),
             last_progress_saved_at: Instant::now(),
             last_watchtime_ping_at: Instant::now(),
             playback_started_sent: false,
@@ -577,6 +586,9 @@ impl YoutubeBrowserApp {
     }
 
     fn set_left_pane(&mut self, open: bool, tab: LeftTab) {
+        if !open || tab != self.settings.left_tab {
+            self.unstarred_kept.clear();
+        }
         self.sidebar_open = open;
         self.settings.sidebar_open = open;
         self.settings.left_tab = tab;
@@ -672,6 +684,10 @@ impl YoutubeBrowserApp {
         let db = self.db.clone();
         let tx = self.bg_tx.clone();
         let logged_in = self.session.is_logged_in();
+        let members = match &target {
+            NavTarget::CategoryFeed { path } => category_feed::members(&self.subscribed_channels, path),
+            _ => Vec::new(),
+        };
 
         std::thread::spawn(move || {
             let res: Result<PagePayload, String> = match target {
@@ -693,6 +709,13 @@ impl YoutubeBrowserApp {
                         PagePayload::Subscriptions(f)
                     })
                     .map_err(|e| e.to_string()),
+
+                NavTarget::CategoryFeed { path } => {
+                    category_feed::fetch(&client, &members).map(|(mut videos, failed)| {
+                        lock_db(&db).annotate_progress(&mut videos);
+                        PagePayload::CategoryFeed { path, videos, channels: members.len(), failed }
+                    })
+                }
 
                 NavTarget::History => {
                     let local = lock_db(&db)
@@ -1099,9 +1122,12 @@ impl YoutubeBrowserApp {
         self.mini_player_pinned = false;
     }
 
-    /// ホームへ戻ったら、ミニプレイヤーで流し続けずに止める。
+    /// ホームや区分の新着一覧へ移ったら、ミニプレイヤーで流し続けずに止める。
     fn stop_playback_if_home(&mut self) {
-        if matches!(self.tabs[self.active_tab_idx].current, NavTarget::Home { .. }) {
+        if matches!(
+            self.tabs[self.active_tab_idx].current,
+            NavTarget::Home { .. } | NavTarget::CategoryFeed { .. }
+        ) {
             self.stop_playback();
         }
     }
@@ -1213,6 +1239,17 @@ impl YoutubeBrowserApp {
                                 tab.page = TabPage::Subscriptions {
                                     videos: f.videos,
                                     continuation: f.continuation,
+                                    loading: false,
+                                    error: None,
+                                };
+                            }
+                            PagePayload::CategoryFeed { path, videos, channels, failed } => {
+                                tab.title = NavTarget::CategoryFeed { path: path.clone() }.default_title();
+                                tab.page = TabPage::CategoryFeed {
+                                    path,
+                                    videos,
+                                    channels,
+                                    failed,
                                     loading: false,
                                     error: None,
                                 };
@@ -2520,10 +2557,9 @@ impl YoutubeBrowserApp {
                 self.show_toast("ローカル視聴履歴を消去しました", false);
             }
             UiAction::ToggleChannelPin(cid) => {
-                let guard = lock_db(&self.db);
-                let _ = guard.toggle_subscription_pin(&cid);
-                if let Ok(list) = guard.list_subscriptions() {
-                    self.subscribed_channels = list;
+                // 読み直すと星付きが先頭へ並び替わるので、その場で印だけ変える
+                if lock_db(&self.db).toggle_subscription_pin(&cid).is_ok() {
+                    toggle_star(&mut self.subscribed_channels, &mut self.unstarred_kept, &cid);
                 }
             }
             UiAction::SwitchChannelTab(new_tab) => {
@@ -3312,11 +3348,12 @@ impl YoutubeBrowserApp {
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
-        const TABS: [(LeftTab, &str, &str); 4] = [
+        const TABS: [(LeftTab, &str, &str); 5] = [
             (LeftTab::YouTube, "YouTube", "▶"),
             (LeftTab::MyLists, "マイリスト", "🎵"),
             (LeftTab::Temp, "一時保存", "📥"),
             (LeftTab::Bookmarks, "ブックマーク", "★"),
+            (LeftTab::Favorites, "お気に入り", "♥"),
         ];
         if self.fullscreen_mode {
             return;
@@ -3372,8 +3409,27 @@ impl YoutubeBrowserApp {
                     }
                     LeftTab::Temp => self.render_temp(ui, actions),
                     LeftTab::Bookmarks => self.render_library(ui, actions),
+                    LeftTab::Favorites => self.render_favorites(ui, actions),
                 }
             });
+    }
+
+    fn render_favorites(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+        let list = favorites(&self.subscribed_channels, &self.unstarred_kept);
+        if list.is_empty() {
+            ui.label("「YouTube」タブの登録チャンネルで、名前の左の☆を押すと、ここに並びます。");
+            return;
+        }
+        let mut edit = None;
+        let thumbs = &mut self.thumbs;
+        egui::ScrollArea::vertical().id_salt("favorites").auto_shrink([false, false]).show(ui, |ui| {
+            for ch in list {
+                channel_row(ui, thumbs, ch, actions, &mut edit);
+            }
+        });
+        if let Some((channel_id, ..)) = edit {
+            actions.push(UiAction::EditChannelCategory { channel_id });
+        }
     }
 
     fn render_temp(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
@@ -3596,6 +3652,12 @@ impl YoutubeBrowserApp {
                     if total_subs > 0 && ui.button("✎ 分類エディタを開く").clicked() {
                         self.category_editor.open = true;
                     }
+                    let mut show_videos: Option<String> = None;
+                    if let Some(sel) = &self.sidebar_selected_category {
+                        if ui.button("▶ この区分の動画を一覧").clicked() {
+                            show_videos = Some(sel.clone());
+                        }
+                    }
                     ui.add_space(4.0);
 
                     let needle = self.sidebar_channel_filter.trim().to_lowercase();
@@ -3607,65 +3669,7 @@ impl YoutubeBrowserApp {
                          ch: &ChannelSummary,
                          actions: &mut Vec<UiAction>,
                          open_cat_editor: &mut Option<(String, String, String)>| {
-                            ui.horizontal(|ui| {
-                                let pin_icon = if ch.pinned { "★" } else { "☆" };
-                                if ui.small_button(pin_icon).clicked() {
-                                    actions.push(UiAction::ToggleChannelPin(ch.channel_id.clone()));
-                                }
-                                let icon = thumbs.avatar(ui, &ch.avatar_url, 20.0);
-                                let prefix = if ch.is_live { "🔴 " } else { "" };
-                                let label = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("{prefix}{}", ch.title)).size(12.5),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                );
-                                let resp = icon | label;
-                                let target = NavTarget::Channel {
-                                    channel_id: ch.channel_id.clone(),
-                                    title: ch.title.clone(),
-                                };
-                                if resp.middle_clicked() {
-                                    actions.push(UiAction::OpenInNewTab(target.clone(), false));
-                                } else if resp.clicked() {
-                                    actions.push(UiAction::NavigateCurrent(target.clone()));
-                                }
-                                resp.context_menu(|ui| {
-                                    if ui.button("新しいタブで開く").clicked() {
-                                        actions.push(UiAction::OpenInNewTab(target, false));
-                                        ui.close();
-                                    }
-                                    let pin_txt = if ch.pinned {
-                                        "ピン留め解除"
-                                    } else {
-                                        "ピン留めする"
-                                    };
-                                    if ui.button(pin_txt).clicked() {
-                                        actions.push(UiAction::ToggleChannelPin(
-                                            ch.channel_id.clone(),
-                                        ));
-                                        ui.close();
-                                    }
-                                    if ui.button("チャンネル登録を解除...").clicked() {
-                                        actions.push(UiAction::ToggleSubscribe {
-                                            channel_id: ch.channel_id.clone(),
-                                            subscribe: false,
-                                            params: None,
-                                        });
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if ui.button("カテゴリを変更...").clicked() {
-                                        *open_cat_editor = Some((
-                                            ch.channel_id.clone(),
-                                            ch.title.clone(),
-                                            ch.category.clone(),
-                                        ));
-                                        ui.close();
-                                    }
-                                });
-                            });
+                            channel_row(ui, thumbs, ch, actions, open_cat_editor);
                         };
 
                     let matches_filter = |ch: &ChannelSummary| -> bool {
@@ -3679,15 +3683,18 @@ impl YoutubeBrowserApp {
                     };
 
                     if has_categories && self.sidebar_selected_category.as_deref() != Some("") {
-                        // ピン留めグループ
+                        // お気に入りグループ
                         let pinned_list: Vec<&ChannelSummary> = self
                             .subscribed_channels
                             .iter()
-                            .filter(|ch| ch.pinned && matches_filter(ch))
+                            .filter(|ch| {
+                                (ch.pinned || self.unstarred_kept.contains(&ch.channel_id))
+                                    && matches_filter(ch)
+                            })
                             .collect();
                         if !pinned_list.is_empty() {
                             egui::CollapsingHeader::new(
-                                RichText::new(format!("★ ピン留め ({})", pinned_list.len()))
+                                RichText::new(format!("★ お気に入り ({})", pinned_list.len()))
                                     .strong()
                                     .size(12.0),
                             )
@@ -3704,7 +3711,7 @@ impl YoutubeBrowserApp {
                         let mut entries: Vec<(&str, Option<&ChannelSummary>)> = Vec::new();
                         let mut uncategorized: Vec<&ChannelSummary> = Vec::new();
                         for ch in &self.subscribed_channels {
-                            if ch.pinned || !matches_filter(ch) {
+                            if !matches_filter(ch) {
                                 continue;
                             }
                             if ch.category.trim().is_empty() {
@@ -3717,6 +3724,7 @@ impl YoutubeBrowserApp {
                             ui,
                             &channel_sort::tree(entries),
                             !needle.is_empty() || self.sidebar_selected_category.is_some(),
+                            &mut show_videos,
                             &mut |ui, ch| render_ch_row(ui, ch, actions, &mut open_cat_editor),
                         );
 
@@ -3731,6 +3739,9 @@ impl YoutubeBrowserApp {
                                 hdr = hdr.open(Some(true));
                             }
                             hdr.show(ui, |ui| {
+                                if ui.small_button("▶ 動画を一覧").clicked() {
+                                    show_videos = Some(String::new());
+                                }
                                 for ch in uncategorized {
                                     render_ch_row(ui, ch, actions, &mut open_cat_editor);
                                 }
@@ -3745,6 +3756,9 @@ impl YoutubeBrowserApp {
                         }
                     }
 
+                    if let Some(path) = show_videos {
+                        actions.push(UiAction::NavigateCurrent(NavTarget::CategoryFeed { path }));
+                    }
                     if let Some(edit) = open_cat_editor {
                         self.editing_channel_category = Some(edit);
                     }
@@ -3828,6 +3842,10 @@ impl YoutubeBrowserApp {
                                     &self.subscribed_channels,
                                     details.as_ref().map_or("", |d| d.channel_id.as_str()),
                                 ),
+                                channel_pinned: pinned_of(
+                                    &self.subscribed_channels,
+                                    details.as_ref().map_or("", |d| d.channel_id.as_str()),
+                                ),
                             },
                             actions,
                         );
@@ -3907,6 +3925,33 @@ impl YoutubeBrowserApp {
                                     ui,
                                     continuation.is_some(),
                                     is_loading,
+                                    actions,
+                                );
+                            }
+
+                            TabPage::CategoryFeed { path, videos, channels, failed, .. } => {
+                                ui.horizontal(|ui| {
+                                    let title = NavTarget::CategoryFeed { path: path.clone() }.default_title();
+                                    ui.label(RichText::new(title).size(19.0).strong());
+                                    if is_loading {
+                                        ui.spinner();
+                                        ui.label("チャンネルの新着を集めています…");
+                                    } else {
+                                        let mut note = format!("{channels} チャンネル・新しい順 {} 本", videos.len());
+                                        if *failed > 0 {
+                                            note.push_str(&format!("（{failed} チャンネルは読み込めませんでした）"));
+                                        }
+                                        ui.label(RichText::new(note).color(TEXT_SECONDARY));
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                render_video_grid(
+                                    ui,
+                                    videos,
+                                    &mut self.thumbs,
+                                    &self.watch_later_ids,
+                                    hide_shorts,
+                                    self.session.is_logged_in().then_some(self.subscribed_channels.as_slice()),
                                     actions,
                                 );
                             }
@@ -4468,6 +4513,10 @@ impl YoutubeBrowserApp {
                                         is_logged_in: logged_in,
                                         prefs: PlayerPrefs::from_settings(&self.settings),
                                         channel_category: category_of(
+                                            &self.subscribed_channels,
+                                            details.as_ref().map_or("", |d| d.channel_id.as_str()),
+                                        ),
+                                        channel_pinned: pinned_of(
                                             &self.subscribed_channels,
                                             details.as_ref().map_or("", |d| d.channel_id.as_str()),
                                         ),
@@ -5137,6 +5186,99 @@ impl YoutubeBrowserApp {
     }
 }
 
+/// 左ペインのチャンネル1行。先頭の星でお気に入りを切り替える。
+fn channel_row(
+    ui: &mut egui::Ui,
+    thumbs: &mut ThumbnailCache,
+    ch: &ChannelSummary,
+    actions: &mut Vec<UiAction>,
+    open_cat_editor: &mut Option<(String, String, String)>,
+) {
+    ui.horizontal(|ui| {
+        let pin_icon = if ch.pinned { "★" } else { "☆" };
+        if ui.small_button(pin_icon).clicked() {
+            actions.push(UiAction::ToggleChannelPin(ch.channel_id.clone()));
+        }
+        let icon = thumbs.avatar(ui, &ch.avatar_url, 20.0);
+        let prefix = if ch.is_live { "🔴 " } else { "" };
+        let label = ui.add(
+            egui::Label::new(
+                RichText::new(format!("{prefix}{}", ch.title)).size(12.5),
+            )
+            .truncate()
+            .sense(Sense::click()),
+        );
+        let resp = icon | label;
+        let target = NavTarget::Channel {
+            channel_id: ch.channel_id.clone(),
+            title: ch.title.clone(),
+        };
+        if resp.middle_clicked() {
+            actions.push(UiAction::OpenInNewTab(target.clone(), false));
+        } else if resp.clicked() {
+            actions.push(UiAction::NavigateCurrent(target.clone()));
+        }
+        resp.context_menu(|ui| {
+            if ui.button("新しいタブで開く").clicked() {
+                actions.push(UiAction::OpenInNewTab(target, false));
+                ui.close();
+            }
+            let pin_txt = if ch.pinned {
+                "お気に入りから外す"
+            } else {
+                "お気に入りに追加"
+            };
+            if ui.button(pin_txt).clicked() {
+                actions.push(UiAction::ToggleChannelPin(
+                    ch.channel_id.clone(),
+                ));
+                ui.close();
+            }
+            if ui.button("チャンネル登録を解除...").clicked() {
+                actions.push(UiAction::ToggleSubscribe {
+                    channel_id: ch.channel_id.clone(),
+                    subscribe: false,
+                    params: None,
+                });
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("カテゴリを変更...").clicked() {
+                *open_cat_editor = Some((
+                    ch.channel_id.clone(),
+                    ch.title.clone(),
+                    ch.category.clone(),
+                ));
+                ui.close();
+            }
+        });
+    });
+}
+
+/// 星を付けたチャンネル（お気に入り）と、外した直後で残しているもの。
+fn favorites<'a>(
+    channels: &'a [ChannelSummary],
+    kept: &std::collections::HashSet<String>,
+) -> Vec<&'a ChannelSummary> {
+    channels.iter().filter(|c| c.pinned || kept.contains(&c.channel_id)).collect()
+}
+
+/// 星の付け外し。並びは変えず、外したものは `kept` に覚える。
+fn toggle_star(
+    channels: &mut [ChannelSummary],
+    kept: &mut std::collections::HashSet<String>,
+    channel_id: &str,
+) {
+    if let Some(ch) = channels.iter_mut().find(|c| c.channel_id == channel_id) {
+        ch.pinned = !ch.pinned;
+        if ch.pinned {
+            kept.remove(channel_id);
+        } else {
+            kept.insert(channel_id.to_string());
+        }
+    }
+}
+
 /// 登録解除の確認。Some(true) は解除、Some(false) は取りやめ、None は開いたまま。
 /// 開くと「登録解除」が選ばれ、Tab でキャンセルと行き来し、Enter で決める。
 fn unsubscribe_dialog(ctx: &egui::Context, title: &str) -> Option<bool> {
@@ -5198,6 +5340,11 @@ fn category_of<'a>(channels: &'a [ChannelSummary], channel_id: &str) -> &'a str 
         .iter()
         .find(|c| c.channel_id == channel_id)
         .map_or("", |c| c.category.as_str())
+}
+
+/// 登録一覧から、お気に入りかどうかを引く。一覧に無ければ None。
+fn pinned_of(channels: &[ChannelSummary], channel_id: &str) -> Option<bool> {
+    channels.iter().find(|c| c.channel_id == channel_id).map(|c| c.pinned)
 }
 
 /// 開いている画面から、そのチャンネルの名前と画像を拾う。見つからなければ ID を名前にする。
@@ -5842,6 +5989,35 @@ mod tests {
             }
         }
         answer
+    }
+
+    #[test]
+    fn favorites_are_only_the_starred_channels() {
+        let ch = |id: &str, pinned| ChannelSummary { channel_id: id.into(), pinned, ..Default::default() };
+        let all = [ch("a", false), ch("b", true), ch("c", false)];
+        let ids: Vec<&str> =
+            favorites(&all, &Default::default()).iter().map(|c| c.channel_id.as_str()).collect();
+        assert_eq!(ids, ["b"]);
+        assert_eq!(pinned_of(&all, "b"), Some(true));
+        assert_eq!(pinned_of(&all, "a"), Some(false));
+        assert_eq!(pinned_of(&all, "x"), None);
+    }
+
+    #[test]
+    fn unstarring_keeps_the_row_in_place() {
+        let ch = |id: &str, pinned| ChannelSummary { channel_id: id.into(), pinned, ..Default::default() };
+        let mut all = [ch("a", true), ch("b", false), ch("c", true)];
+        let mut kept = Default::default();
+        let ids = |all: &[ChannelSummary], kept: &_| {
+            favorites(all, kept).iter().map(|c| c.channel_id.clone()).collect::<Vec<_>>()
+        };
+        toggle_star(&mut all, &mut kept, "a");
+        assert!(!all[0].pinned);
+        assert_eq!(ids(&all, &kept), ["a", "c"]);
+        toggle_star(&mut all, &mut kept, "b");
+        assert_eq!(ids(&all, &kept), ["a", "b", "c"]);
+        toggle_star(&mut all, &mut kept, "a");
+        assert!(all[0].pinned && kept.is_empty());
     }
 
     #[test]

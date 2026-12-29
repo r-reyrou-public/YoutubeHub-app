@@ -764,6 +764,8 @@ pub struct WatchRenderCtx<'a> {
     pub prefs: PlayerPrefs,
     /// 投稿者のチャンネルを保存している区分。
     pub channel_category: &'a str,
+    /// 投稿者のお気に入りの状態。登録一覧に無ければ None（星を出さない）。
+    pub channel_pinned: Option<bool>,
 }
 
 pub fn render_watch_page(
@@ -794,6 +796,7 @@ pub fn render_watch_page(
         is_logged_in,
         prefs,
         channel_category,
+        channel_pinned,
     } = ctx;
 
     let avail_w = ui.available_width();
@@ -899,6 +902,7 @@ pub fn render_watch_page(
                             status.position_secs as u64,
                             is_logged_in,
                             channel_category,
+                            channel_pinned,
                             actions,
                         );
                         ui.add_space(12.0);
@@ -1221,17 +1225,30 @@ fn render_watch_metadata(
     current_pos_secs: u64,
     is_logged_in: bool,
     channel_category: &str,
+    channel_pinned: Option<bool>,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.label(
-        RichText::new(&d.title)
-            .size(19.0)
-            .strong()
-            .color(TEXT_PRIMARY),
-    );
+    // 公開日はタイトルに続けて小さく出す。長いタイトルは折り返し、その後ろに付く
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(&d.title)
+                .size(19.0)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        if !d.published_text.is_empty() {
+            ui.label(RichText::new(&d.published_text).size(11.5).color(TEXT_SECONDARY));
+        }
+    });
     ui.add_space(6.0);
 
     ui.horizontal_wrapped(|ui| {
+        if let Some(pinned) = channel_pinned {
+            let (star, hint) = if pinned { ("★", "お気に入りから外す") } else { ("☆", "お気に入りに追加") };
+            if ui.button(star).on_hover_text(hint).clicked() {
+                actions.push(UiAction::ToggleChannelPin(d.channel_id.clone()));
+            }
+        }
         let icon = thumbs.avatar(ui, &d.channel_avatar_url, 36.0);
         let name = ui.button(RichText::new(&d.channel).strong());
         if (icon | name).on_hover_text("チャンネルを開く").clicked()

@@ -5,6 +5,7 @@ mod ai_cli;
 mod auth;
 mod bookmarks;
 mod bridge;
+mod category_feed;
 mod channel_sort;
 mod db;
 mod dpapi;

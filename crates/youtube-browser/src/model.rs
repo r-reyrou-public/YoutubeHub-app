@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 pub enum NavTarget {
     Home { category_params: Option<String>, category_title: Option<String> },
     Subscriptions,
+    /// 区分のチャンネルの新着（空なら未分類）。
+    CategoryFeed { path: String },
     History,
     WatchLater,
     Liked,
@@ -20,6 +22,7 @@ impl NavTarget {
         match self {
             NavTarget::Home { .. } => "https://www.youtube.com/".to_string(),
             NavTarget::Subscriptions => "https://www.youtube.com/feed/subscriptions".to_string(),
+            NavTarget::CategoryFeed { path } => format!("youtubehub://category/{path}"),
             NavTarget::History => "https://www.youtube.com/feed/history".to_string(),
             NavTarget::WatchLater => "https://www.youtube.com/playlist?list=WL".to_string(),
             NavTarget::Liked => "https://www.youtube.com/playlist?list=LL".to_string(),
@@ -52,6 +55,8 @@ impl NavTarget {
                 .map(|s| format!("ホーム - {s}"))
                 .unwrap_or_else(|| "YouTube - ホーム".to_string()),
             NavTarget::Subscriptions => "登録チャンネル".to_string(),
+            NavTarget::CategoryFeed { path } if path.is_empty() => "未分類の新着".to_string(),
+            NavTarget::CategoryFeed { path } => format!("{path} の新着"),
             NavTarget::History => "視聴履歴".to_string(),
             NavTarget::WatchLater => "後で見る".to_string(),
             NavTarget::Liked => "高く評価した動画".to_string(),
@@ -333,6 +338,15 @@ pub enum TabPage {
         loading: bool,
         error: Option<String>,
     },
+    CategoryFeed {
+        path: String,
+        videos: Vec<VideoSummary>,
+        /// 対象のチャンネル数と、読み込めなかった数。
+        channels: usize,
+        failed: usize,
+        loading: bool,
+        error: Option<String>,
+    },
     History {
         search: String,
         only_incomplete: bool,
@@ -425,6 +439,14 @@ impl TabPage {
             NavTarget::Subscriptions => TabPage::Subscriptions {
                 videos: Vec::new(),
                 continuation: None,
+                loading: true,
+                error: None,
+            },
+            NavTarget::CategoryFeed { path } => TabPage::CategoryFeed {
+                path: path.clone(),
+                videos: Vec::new(),
+                channels: 0,
+                failed: 0,
                 loading: true,
                 error: None,
             },
@@ -530,6 +552,7 @@ impl TabPage {
         match self {
             TabPage::Home { loading, .. }
             | TabPage::Subscriptions { loading, .. }
+            | TabPage::CategoryFeed { loading, .. }
             | TabPage::History { loading, .. }
             | TabPage::WatchLater { loading, .. }
             | TabPage::Liked { loading, .. }
@@ -546,6 +569,7 @@ impl TabPage {
         match self {
             TabPage::Home { loading, .. }
             | TabPage::Subscriptions { loading, .. }
+            | TabPage::CategoryFeed { loading, .. }
             | TabPage::History { loading, .. }
             | TabPage::WatchLater { loading, .. }
             | TabPage::Liked { loading, .. }
@@ -562,6 +586,7 @@ impl TabPage {
         match self {
             TabPage::Home { error, .. }
             | TabPage::Subscriptions { error, .. }
+            | TabPage::CategoryFeed { error, .. }
             | TabPage::History { error, .. }
             | TabPage::WatchLater { error, .. }
             | TabPage::Liked { error, .. }
@@ -578,6 +603,7 @@ impl TabPage {
         match self {
             TabPage::Home { error, .. }
             | TabPage::Subscriptions { error, .. }
+            | TabPage::CategoryFeed { error, .. }
             | TabPage::History { error, .. }
             | TabPage::WatchLater { error, .. }
             | TabPage::Liked { error, .. }
@@ -758,6 +784,7 @@ pub enum LeftTab {
     MyLists,
     Temp,
     Bookmarks,
+    Favorites,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -914,6 +941,11 @@ pub fn parse_youtube_input(input: &str) -> NavTarget {
             video_id: id,
             start_secs,
         };
+    }
+
+    // 区分の新着ページ（アドレス欄に出した表記をそのまま受ける）
+    if let Some(path) = trimmed.strip_prefix("youtubehub://category/") {
+        return NavTarget::CategoryFeed { path: path.to_string() };
     }
 
     if let Ok(parsed) = url::Url::parse(trimmed) {
