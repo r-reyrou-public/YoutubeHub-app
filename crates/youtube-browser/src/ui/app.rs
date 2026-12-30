@@ -201,11 +201,53 @@ impl TreeState {
 }
 
 /// 区分の木を、折りたためる見出しで描く。
+/// 並びに出すカテゴリ名（区分のいちばん下の名前）。
+fn category_name(path: &str) -> &str {
+    match path.rsplit('/').next() {
+        Some(name) if !name.is_empty() => name,
+        _ => "未分類",
+    }
+}
+
+/// 左ペインの並び。よく見るカテゴリは、登録チャンネルの下に入る。
+fn nav_items(categories: &[String]) -> Vec<(String, NavTarget)> {
+    let mut items = vec![
+        ("🏠 ホーム (おすすめ)".to_string(), NavTarget::Home { category_params: None, category_title: None }),
+        ("📺 登録チャンネル".to_string(), NavTarget::Subscriptions),
+    ];
+    items.extend(categories.iter().map(|path| {
+        (format!("📁 {}", category_name(path)), NavTarget::CategoryFeed { path: path.clone() })
+    }));
+    items.extend(
+        [
+            ("🕒 視聴履歴", NavTarget::History),
+            ("⏰ 後で見る", NavTarget::WatchLater),
+            ("👍 高く評価した動画", NavTarget::Liked),
+            ("📂 再生リスト", NavTarget::Playlists),
+        ]
+        .map(|(label, target)| (label.to_string(), target)),
+    );
+    items
+}
+
+/// 「動画を一覧」の横に置く、並びへの追加/削除ボタン。
+fn nav_toggle_button(ui: &mut egui::Ui, path: &str, registered: &[String]) -> bool {
+    let name = category_name(path);
+    let (label, hint) = if registered.iter().any(|c| c == path) {
+        ("－ 削除", format!("「{name}」を左の並びから外します"))
+    } else {
+        ("＋ 追加", format!("「{name}」を左の並びに追加します"))
+    };
+    ui.small_button(label).on_hover_text(hint).clicked()
+}
+
 fn render_category_nodes<'a>(
     ui: &mut egui::Ui,
     nodes: &[channel_sort::Node<Option<&'a ChannelSummary>>],
     force_open: bool,
     show_videos: &mut Option<String>,
+    registered: &[String],
+    toggle_nav: &mut Option<String>,
     tree: &mut TreeState,
     row: &mut dyn FnMut(&mut egui::Ui, &'a ChannelSummary),
 ) {
@@ -219,10 +261,15 @@ fn render_category_nodes<'a>(
         // 大分類は開いておく。未更新ch は閉じる。
         let default_open = !node.path.contains('/') && node.path != STALE;
         tree.header(ui, header, &node.path, default_open, force_open, |ui, tree| {
-            if ui.small_button("▶ 動画を一覧").clicked() {
-                *show_videos = Some(node.path.clone());
-            }
-            render_category_nodes(ui, &node.children, force_open, show_videos, tree, row);
+            ui.horizontal(|ui| {
+                if ui.small_button("▶ 動画を一覧").clicked() {
+                    *show_videos = Some(node.path.clone());
+                }
+                if nav_toggle_button(ui, &node.path, registered) {
+                    *toggle_nav = Some(node.path.clone());
+                }
+            });
+            render_category_nodes(ui, &node.children, force_open, show_videos, registered, toggle_nav, tree, row);
             for ch in node.items.iter().flatten() {
                 row(ui, ch);
             }
@@ -2431,6 +2478,16 @@ impl YoutubeBrowserApp {
                     self.stop_playback_if_home();
                 }
             }
+            UiAction::ToggleNavCategory(path) => {
+                let added = self.settings.toggle_nav_category(&path);
+                let name = category_name(&path);
+                let saved = lock_db(&self.db).save_settings(&self.settings);
+                match saved {
+                    Ok(()) if added => self.show_toast(format!("「{name}」を並びに追加しました"), false),
+                    Ok(()) => self.show_toast(format!("「{name}」を並びから外しました"), false),
+                    Err(e) => self.show_toast(e.to_string(), true),
+                }
+            }
             UiAction::BackToList => {
                 if self.fullscreen_mode {
                     self.fullscreen_mode = false;
@@ -3644,28 +3701,29 @@ impl YoutubeBrowserApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let cur = &self.tabs[self.active_tab_idx].current;
 
-                    let nav_items = [
-                        (
-                            "🏠 ホーム (おすすめ)",
-                            NavTarget::Home {
-                                category_params: None,
-                                category_title: None,
-                            },
-                        ),
-                        ("📺 登録チャンネル", NavTarget::Subscriptions),
-                        ("🕒 視聴履歴", NavTarget::History),
-                        ("⏰ 後で見る", NavTarget::WatchLater),
-                        ("👍 高く評価した動画", NavTarget::Liked),
-                        ("📂 再生リスト", NavTarget::Playlists),
-                    ];
-                    for (label, target) in nav_items {
+                    let mut remove_nav: Option<String> = None;
+                    for (label, target) in nav_items(&self.settings.nav_categories) {
                         let selected = cur == &target;
-                        let resp = ui.selectable_label(selected, RichText::new(label).size(13.5));
+                        let mut resp = ui.selectable_label(selected, RichText::new(label).size(13.5));
+                        if let NavTarget::CategoryFeed { path } = &target {
+                            if !path.is_empty() {
+                                resp = resp.on_hover_text(path);
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("並びから削除").clicked() {
+                                    remove_nav = Some(path.clone());
+                                    ui.close();
+                                }
+                            });
+                        }
                         if resp.middle_clicked() {
                             actions.push(UiAction::OpenInNewTab(target, false));
                         } else if resp.clicked() {
                             actions.push(UiAction::NavigateCurrent(target));
                         }
+                    }
+                    if let Some(path) = remove_nav {
+                        actions.push(UiAction::ToggleNavCategory(path));
                     }
 
                     ui.separator();
@@ -3822,10 +3880,16 @@ impl YoutubeBrowserApp {
                         self.category_editor.open = true;
                     }
                     let mut show_videos: Option<String> = None;
+                    let mut toggle_nav: Option<String> = None;
                     if let Some(sel) = &self.sidebar_selected_category {
-                        if ui.button("▶ この区分の動画を一覧").clicked() {
-                            show_videos = Some(sel.clone());
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("▶ この区分の動画を一覧").clicked() {
+                                show_videos = Some(sel.clone());
+                            }
+                            if nav_toggle_button(ui, sel, &self.settings.nav_categories) {
+                                toggle_nav = Some(sel.clone());
+                            }
+                        });
                     }
                     ui.add_space(4.0);
 
@@ -3898,6 +3962,8 @@ impl YoutubeBrowserApp {
                             &channel_sort::tree(entries),
                             !needle.is_empty() || self.sidebar_selected_category.is_some(),
                             &mut show_videos,
+                            &self.settings.nav_categories,
+                            &mut toggle_nav,
                             &mut tree,
                             &mut |ui, ch| render_ch_row(ui, ch, actions, &mut open_cat_editor),
                         );
@@ -3910,9 +3976,14 @@ impl YoutubeBrowserApp {
                             )
                             .id_salt(("sb_group_uncat", !needle.is_empty()));
                             tree.header(ui, header, "", false, !needle.is_empty(), |ui, _| {
-                                if ui.small_button("▶ 動画を一覧").clicked() {
-                                    show_videos = Some(String::new());
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("▶ 動画を一覧").clicked() {
+                                        show_videos = Some(String::new());
+                                    }
+                                    if nav_toggle_button(ui, "", &self.settings.nav_categories) {
+                                        toggle_nav = Some(String::new());
+                                    }
+                                });
                                 for ch in uncategorized {
                                     render_ch_row(ui, ch, actions, &mut open_cat_editor);
                                 }
@@ -3933,6 +4004,9 @@ impl YoutubeBrowserApp {
                     }
                     if let Some(path) = show_videos {
                         actions.push(UiAction::NavigateCurrent(NavTarget::CategoryFeed { path }));
+                    }
+                    if let Some(path) = toggle_nav {
+                        actions.push(UiAction::ToggleNavCategory(path));
                     }
                     if let Some(edit) = open_cat_editor {
                         self.editing_channel_category = Some(edit);
@@ -4117,6 +4191,9 @@ impl YoutubeBrowserApp {
                                             note.push_str(&format!("（{failed} チャンネルは読み込めませんでした）"));
                                         }
                                         ui.label(RichText::new(note).color(TEXT_SECONDARY));
+                                    }
+                                    if nav_toggle_button(ui, path, &self.settings.nav_categories) {
+                                        actions.push(UiAction::ToggleNavCategory(path.clone()));
                                     }
                                 });
                                 ui.add_space(10.0);
@@ -6155,6 +6232,25 @@ mod tests {
         }
         // 起動時にURLを渡されたら、そちらを開く。
         assert!(matches!(start_target(Some(NavTarget::History), "abc".into()), NavTarget::History));
+    }
+
+    #[test]
+    fn frequent_categories_line_up_under_subscriptions_by_name() {
+        let mut settings = AppSettings::default();
+        assert!(settings.toggle_nav_category("趣味/料理/和食"));
+        assert!(settings.toggle_nav_category(""));
+        let items = nav_items(&settings.nav_categories);
+        let labels: Vec<&str> = items.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels[1..4], ["📺 登録チャンネル", "📁 和食", "📁 未分類"]);
+        assert_eq!(items[2].1, NavTarget::CategoryFeed { path: "趣味/料理/和食".into() });
+
+        // 追加した並びは、次の起動でも残る
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.nav_categories, settings.nav_categories);
+
+        assert!(!settings.toggle_nav_category("趣味/料理/和食"));
+        assert_eq!(settings.nav_categories, [""]);
     }
 
     #[test]

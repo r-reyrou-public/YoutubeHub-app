@@ -818,6 +818,8 @@ pub struct AppSettings {
     pub left_tab: LeftTab,
     /// 左ペインのツリーで、開閉を切り替えた見出し（区分のパス → 開いているか）。
     pub tree_open: std::collections::BTreeMap<String, bool>,
+    /// 左ペインの並びに追加した、よく見るカテゴリ（区分のパス。空なら未分類）。追加した順。
+    pub nav_categories: Vec<String>,
     /// 閉じたときに見ていた動画。次の起動で、続きから開く。
     #[serde(default)]
     pub resume_video: String,
@@ -845,6 +847,17 @@ pub struct AppSettings {
 }
 
 impl AppSettings {
+    /// よく見るカテゴリを並びに追加する。もう並んでいれば外す。追加したら true。
+    pub fn toggle_nav_category(&mut self, path: &str) -> bool {
+        let added = !self.nav_categories.iter().any(|c| c == path);
+        if added {
+            self.nav_categories.push(path.to_string());
+        } else {
+            self.nav_categories.retain(|c| c != path);
+        }
+        added
+    }
+
     pub fn clamped_scroll_speed(&self) -> f32 {
         if self.scroll_speed.is_finite() {
             self.scroll_speed.clamp(0.25, 5.0)
@@ -868,6 +881,7 @@ impl Default for AppSettings {
             sidebar_open: true,
             left_tab: LeftTab::default(),
             tree_open: Default::default(),
+            nav_categories: Vec::new(),
             resume_video: String::new(),
             write_method: WriteMethod::default(),
             theater_mode: false,

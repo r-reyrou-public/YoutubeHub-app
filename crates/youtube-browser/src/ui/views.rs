@@ -88,6 +88,8 @@ pub enum UiAction {
     PlayerToggleMiniMode,
     PlayerStop,
     BackToList,
+    /// よく見るカテゴリを左の並びに追加、または外す。
+    ToggleNavCategory(String),
     FocusWatchTab,
     OpenUrlExternal(String),
     StartGoogleLogin,
