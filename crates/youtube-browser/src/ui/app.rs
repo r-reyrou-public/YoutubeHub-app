@@ -481,6 +481,7 @@ impl YoutubeBrowserApp {
         let player = MpvPlayer::new(cc);
         player.set_volume((settings.default_volume * 100.0) as f64);
         player.set_speed(settings.default_speed);
+        player.set_readahead(settings.readahead_secs, settings.readahead_batch);
         player.set_muted(settings.muted);
         player.set_caption_style(settings.caption_scale, &settings.caption_color, settings.caption_background);
 
@@ -3014,6 +3015,8 @@ impl YoutubeBrowserApp {
                 self.player
                     .set_volume((self.settings.default_volume * 100.0) as f64);
                 self.player.set_speed(self.settings.default_speed);
+                self.player
+                    .set_readahead(self.settings.readahead_secs, self.settings.readahead_batch);
                 let save_res = lock_db(&self.db).save_settings(&self.settings);
                 match save_res {
                     Ok(()) => {
@@ -5077,6 +5080,8 @@ impl YoutubeBrowserApp {
                         });
                 });
                 ui.add_space(4.0);
+                readahead_rows(ui, &mut self.settings_draft);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("スクロール量:");
                     ui.add(
@@ -5741,6 +5746,33 @@ fn category_window(
         unsubscribe,
         rect: shown.map_or(egui::Rect::NOTHING, |r| r.response.rect),
     }
+}
+
+/// 先読みの長さと方法の設定欄。
+fn readahead_rows(ui: &mut egui::Ui, settings: &mut AppSettings) {
+    let label = |secs: u32| if secs < 60 { format!("{secs}秒") } else { format!("{}分", secs / 60) };
+    ui.horizontal(|ui| {
+        ui.label("先読みの長さ:");
+        egui::ComboBox::from_id_salt("settings_readahead")
+            .selected_text(label(settings.readahead_secs))
+            .show_ui(ui, |ui| {
+                for secs in [30u32, 60, 120, 300] {
+                    ui.selectable_value(&mut settings.readahead_secs, secs, label(secs));
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.label("先読みの方法:");
+        ui.radio_value(&mut settings.readahead_batch, true, "まとめて読む");
+        ui.radio_value(&mut settings.readahead_batch, false, "常に読み足す");
+    });
+    let secs = settings.readahead_secs;
+    let note = if settings.readahead_batch {
+        format!("残りが{}秒を切ったら、また{}先まで読みます。長くするほど使用メモリが増えます。", secs * 3 / 4, label(secs))
+    } else {
+        format!("常に{}先まで読み足します。長くするほど使用メモリが増えます。", label(secs))
+    };
+    ui.label(RichText::new(note).size(11.0).color(TEXT_SECONDARY));
 }
 
 fn gesture_tab(ui: &mut egui::Ui, settings: &mut GestureSettings) {

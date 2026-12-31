@@ -810,6 +810,10 @@ pub struct AppSettings {
     #[serde(default = "default_scroll_speed")]
     pub scroll_speed: f32,
     pub autoplay_next: bool,
+    /// 再生で先読みする長さ（秒）。
+    pub readahead_secs: u32,
+    /// 先読みをまとめて行うか（残りが4分の3になったら再開）。false なら常に読み足す。
+    pub readahead_batch: bool,
     pub sync_google_history: bool,
     pub hide_shorts: bool,
     pub media_player_dir: String,
@@ -875,6 +879,8 @@ impl Default for AppSettings {
             default_speed: 1.0,
             scroll_speed: 1.0,
             autoplay_next: true,
+            readahead_secs: 120,
+            readahead_batch: true,
             sync_google_history: true,
             hide_shorts: false,
             media_player_dir: String::new(),

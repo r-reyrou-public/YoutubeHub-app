@@ -353,12 +353,9 @@ impl MpvPlayer {
             set_opt_str(&api, handle, "ytdl", "no");
             set_opt_str(&api, handle, "cache", "yes");
             set_opt_str(&api, handle, "cache-pause-initial", "no");
-            set_opt_str(&api, handle, "cache-secs", "30");
-            set_opt_str(&api, handle, "demuxer-max-bytes", "128MiB");
             // 見終わった分の保持は小さくする（既定は 50MiB で、先読みの空き分まで借りる）
             set_opt_str(&api, handle, "demuxer-max-back-bytes", "16MiB");
             set_opt_str(&api, handle, "demuxer-donate-buffer", "no");
-            set_opt_str(&api, handle, "demuxer-readahead-secs", "20");
             set_opt_str(&api, handle, "demuxer-lavf-probesize", "500000");
             set_opt_str(&api, handle, "demuxer-lavf-analyzeduration", "0.5");
             set_opt_str(
@@ -577,6 +574,16 @@ impl MpvPlayer {
         if let Ok(mut cache) = core.poll_cache.lock() {
             cache.status.position_secs = (cache.status.position_secs + delta).max(0.0);
             cache.dirty = true;
+        }
+    }
+
+    /// 先読みの長さと方法。再生中に変えても反映される。
+    pub fn set_readahead(&self, secs: u32, batch: bool) {
+        let Some(core) = &self.core else {
+            return;
+        };
+        for (key, value) in readahead_options(secs, batch) {
+            run_command(&core.api, core.handle, &["set", key, &value]);
         }
     }
 
@@ -834,9 +841,8 @@ impl MpvPlayer {
 
         let callback = egui_glow::CallbackFn::new(move |info, painter| {
             let gl = painter.gl();
-            let vp = info.viewport_in_pixels();
-            let w = vp.width_px.max(1);
-            let h = vp.height_px.max(1);
+            // 画面の外にはみ出た分は、GL と切り抜き（scissor）が捨てる
+            let [x, y, w, h] = video_pixels(info.viewport, info.pixels_per_point, info.screen_size_px[1]);
 
             unsafe {
                 let flags = (core.api.render_context_update)(core.render_ctx);
@@ -935,10 +941,10 @@ impl MpvPlayer {
                         0,
                         w,
                         h,
-                        vp.left_px,
-                        vp.from_bottom_px,
-                        vp.left_px + w,
-                        vp.from_bottom_px + h,
+                        x,
+                        y,
+                        x + w,
+                        y + h,
                         glow::COLOR_BUFFER_BIT,
                         glow::NEAREST,
                     );
@@ -953,6 +959,28 @@ impl MpvPlayer {
             callback: Arc::new(callback),
         });
     }
+}
+
+/// 映像を描く位置と大きさ（左、下から、幅、高さ）。
+/// `viewport_in_pixels` は画面内に切り詰めるので、スクロールではみ出すと大きさが変わり、
+/// 映像が縮んで毎回描き直しになる（ちらつく）。切り詰めずに求める。
+fn video_pixels(rect: egui::Rect, pixels_per_point: f32, screen_height: u32) -> [i32; 4] {
+    let px = |v: f32| (v * pixels_per_point).round() as i32;
+    let (w, h) = (px(rect.width()).max(1), px(rect.height()).max(1));
+    [px(rect.min.x), screen_height as i32 - px(rect.min.y) - h, w, h]
+}
+
+/// 先読みの設定値。動画の残りが短ければ、終わりまでで止まる。
+/// 容量の上限は、4K（約25Mbps）でもその長さが入る大きさ（使う分だけ確保される）。
+/// まとめ読みは、残りが4分の3を切ったら、また上限まで読む。
+pub fn readahead_options(secs: u32, batch: bool) -> [(&'static str, String); 4] {
+    let secs = secs.clamp(10, 600);
+    [
+        ("cache-secs", secs.to_string()),
+        ("demuxer-readahead-secs", secs.to_string()),
+        ("demuxer-max-bytes", format!("{}MiB", (secs * 16 / 5).clamp(128, 1024))),
+        ("demuxer-hysteresis-secs", if batch { secs * 3 / 4 } else { 0 }.to_string()),
+    ]
 }
 
 fn set_opt_str(api: &MpvApi, handle: *mut c_void, key: &str, val: &str) {
@@ -1031,3 +1059,27 @@ fn get_double_cstr(api: &MpvApi, handle: *mut c_void, key: &CStr) -> Option<f64>
 
 #[allow(dead_code)]
 const _KEEP_INT64: c_int = MPV_FORMAT_INT64;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn readahead_follows_the_settings() {
+        let values = |secs, batch| super::readahead_options(secs, batch).map(|(_, v)| v);
+        assert_eq!(values(120, true), ["120", "120", "384MiB", "90"]);
+        assert_eq!(values(30, false), ["30", "30", "128MiB", "0"]);
+        assert_eq!(values(300, true), ["300", "300", "960MiB", "225"]);
+        let saved: crate::model::AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!((saved.readahead_secs, saved.readahead_batch), (120, true));
+    }
+
+    #[test]
+    fn video_keeps_its_size_while_scrolled_off_the_screen() {
+        let size = egui::vec2(640.0, 360.0);
+        for top in [100.0, 0.0, -40.3, -200.7, -500.0] {
+            let rect = egui::Rect::from_min_size(egui::pos2(8.0, top), size);
+            let [x, y, w, h] = super::video_pixels(rect, 1.25, 900);
+            assert_eq!((x, w, h), (10, 800, 450), "{top}");
+            assert_eq!(y + h, 900 - (top * 1.25_f32).round() as i32, "上端はそのまま: {top}");
+        }
+    }
+}
