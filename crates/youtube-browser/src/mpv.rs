@@ -32,6 +32,7 @@ const OBS_SPEED: u64 = 7;
 const OBS_IDLE_ACTIVE: u64 = 8;
 const OBS_EOF: u64 = 9;
 const OBS_ASPECT: u64 = 10;
+const OBS_CACHE_TIME: u64 = 11;
 
 const MPV_RENDER_PARAM_INVALID: c_int = 0;
 const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
@@ -246,6 +247,8 @@ pub struct PlayerStatus {
     pub buffering: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
+    /// 先読みが届いている位置（秒）。分からなければ 0。
+    pub cached_secs: f64,
     pub volume: f64,
     pub muted: bool,
     pub speed: f64,
@@ -418,6 +421,7 @@ impl MpvPlayer {
                     (OBS_IDLE_ACTIVE, c"idle-active", MPV_FORMAT_FLAG),
                     (OBS_EOF, c"eof-reached", MPV_FORMAT_FLAG),
                     (OBS_ASPECT, c"video-params/aspect", MPV_FORMAT_DOUBLE),
+                    (OBS_CACHE_TIME, c"demuxer-cache-time", MPV_FORMAT_DOUBLE),
                 ] {
                     if obs_fn(handle, id, name.as_ptr(), fmt) < 0 {
                         ok = false;
@@ -535,6 +539,7 @@ impl MpvPlayer {
             cache.status.paused = false;
             cache.status.position_secs = 0.0;
             cache.status.duration_secs = 0.0;
+            cache.status.cached_secs = 0.0;
             cache.status.last_error = None;
             cache.loaded_sub_urls.clear();
             cache.dirty = true;
@@ -747,8 +752,11 @@ impl MpvPlayer {
                             OBS_VOLUME => cache.status.volume = val,
                             OBS_SPEED => cache.status.speed = val,
                             OBS_ASPECT => cache.status.aspect = val,
+                            OBS_CACHE_TIME => cache.status.cached_secs = val.max(0.0),
                             _ => {}
                         }
+                    } else if prop.format == MPV_FORMAT_NONE && ud == OBS_CACHE_TIME {
+                        cache.status.cached_secs = 0.0;
                     } else if prop.format == MPV_FORMAT_NONE && ud == OBS_IDLE_ACTIVE {
                         cache.status.loaded = false;
                     }
@@ -780,6 +788,8 @@ impl MpvPlayer {
                 if let Some(v) = get_double_cstr(&core.api, core.handle, c"duration") {
                     cache.status.duration_secs = v.max(0.0);
                 }
+                cache.status.cached_secs =
+                    get_double_cstr(&core.api, core.handle, c"demuxer-cache-time").unwrap_or(0.0).max(0.0);
                 if let Some(v) = get_double_cstr(&core.api, core.handle, c"volume") {
                     cache.status.volume = v;
                 }
@@ -843,6 +853,11 @@ impl MpvPlayer {
             let gl = painter.gl();
             // 画面の外にはみ出た分は、GL と切り抜き（scissor）が捨てる
             let [x, y, w, h] = video_pixels(info.viewport, info.pixels_per_point, info.screen_size_px[1]);
+            let clip = info.clip_rect_in_pixels();
+            let visible = visible_blit(
+                [x, y, w, h],
+                [clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px],
+            );
 
             unsafe {
                 let flags = (core.api.render_context_update)(core.render_ctx);
@@ -905,6 +920,8 @@ impl MpvPlayer {
                 if let Some(target) = guard.as_ref() {
                     if (flags & MPV_RENDER_UPDATE_FRAME) != 0 || need_recreate {
                         let fbo_id: c_int = std::mem::transmute::<glow::Framebuffer, u32>(target.fbo) as c_int;
+                        // egui の切り抜きが残っていると、映像用バッファが欠ける
+                        gl.disable(glow::SCISSOR_TEST);
                         let mut fbo_param = MpvOpenglFbo {
                             fbo: fbo_id,
                             w,
@@ -936,18 +953,23 @@ impl MpvPlayer {
 
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(target.fbo));
                     gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, painter.intermediate_fbo());
-                    gl.blit_framebuffer(
-                        0,
-                        0,
-                        w,
-                        h,
-                        x,
-                        y,
-                        x + w,
-                        y + h,
-                        glow::COLOR_BUFFER_BIT,
-                        glow::NEAREST,
-                    );
+                    // mpv は描くと scissor を切るので、任せずに見える範囲だけを写す
+                    // （任せると、新しいコマのときだけ枠の外へはみ出して、ちらつく）
+                    gl.disable(glow::SCISSOR_TEST);
+                    if let Some(([sx, sy], [dx, dy], [vw, vh])) = visible {
+                        gl.blit_framebuffer(
+                            sx,
+                            sy,
+                            sx + vw,
+                            sy + vh,
+                            dx,
+                            dy,
+                            dx + vw,
+                            dy + vh,
+                            glow::COLOR_BUFFER_BIT,
+                            glow::NEAREST,
+                        );
+                    }
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
                     gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, painter.intermediate_fbo());
                 }
@@ -981,6 +1003,17 @@ pub fn readahead_options(secs: u32, batch: bool) -> [(&'static str, String); 4] 
         ("demuxer-max-bytes", format!("{}MiB", (secs * 16 / 5).clamp(128, 1024))),
         ("demuxer-hysteresis-secs", if batch { secs * 3 / 4 } else { 0 }.to_string()),
     ]
+}
+
+/// 映像（左、下から、幅、高さ）のうち、切り抜きの中に見える部分。
+/// (映像用バッファの中の位置, 画面の位置, 大きさ)。見えなければ None。
+fn visible_blit(video: [i32; 4], clip: [i32; 4]) -> Option<([i32; 2], [i32; 2], [i32; 2])> {
+    let [x, y, w, h] = video;
+    let [cx, cy, cw, ch] = clip;
+    let (left, bottom) = (x.max(cx), y.max(cy));
+    let (right, top) = ((x + w).min(cx + cw), (y + h).min(cy + ch));
+    (right > left && top > bottom)
+        .then(|| ([left - x, bottom - y], [left, bottom], [right - left, top - bottom]))
 }
 
 fn set_opt_str(api: &MpvApi, handle: *mut c_void, key: &str, val: &str) {
@@ -1062,6 +1095,20 @@ const _KEEP_INT64: c_int = MPV_FORMAT_INT64;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn video_is_copied_only_inside_the_frame() {
+        // 画面は高さ900。上の帯が50なので、切り抜きは下から850まで。
+        let clip = [300, 0, 1000, 850];
+        // 全部見える
+        assert_eq!(super::visible_blit([310, 400, 640, 360], clip), Some(([0, 0], [310, 400], [640, 360])));
+        // 上にはみ出した分（帯の上）は写さない
+        assert_eq!(super::visible_blit([310, 700, 640, 360], clip), Some(([0, 0], [310, 700], [640, 150])));
+        // 下にはみ出したら、バッファの途中から写す
+        assert_eq!(super::visible_blit([310, -100, 640, 360], clip), Some(([0, 100], [310, 0], [640, 260])));
+        // すっかり外
+        assert_eq!(super::visible_blit([310, 900, 640, 360], clip), None);
+    }
+
     #[test]
     fn readahead_follows_the_settings() {
         let values = |secs, batch| super::readahead_options(secs, batch).map(|(_, v)| v);

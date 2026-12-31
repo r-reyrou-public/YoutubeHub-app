@@ -339,7 +339,7 @@ pub fn draw_controls(
         ui.spacing_mut().item_spacing.y = 0.0;
         let dur = status.duration_secs.max(1.0);
         let mut pos = status.position_secs.clamp(0.0, dur);
-        if render_seek_bar(ui, bar.width(), &mut pos, dur) {
+        if render_seek_bar(ui, bar.width(), &mut pos, status.cached_secs, dur) {
             actions.push(UiAction::PlayerSeekAbs(pos));
         }
         ui.add_space(4.0);

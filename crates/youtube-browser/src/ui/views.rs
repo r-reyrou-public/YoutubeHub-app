@@ -1046,7 +1046,9 @@ pub fn render_player_box(
     });
 }
 
-pub fn render_seek_bar(ui: &mut Ui, width: f32, pos: &mut f64, dur: f64) -> bool {
+const BUFFERED_GRAY: Color32 = Color32::from_rgb(145, 145, 145);
+
+pub fn render_seek_bar(ui: &mut Ui, width: f32, pos: &mut f64, buffered: f64, dur: f64) -> bool {
     let width = width.max(40.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click_and_drag());
     let active = resp.hovered() || resp.dragged();
@@ -1072,6 +1074,12 @@ pub fn render_seek_bar(ui: &mut Ui, width: f32, pos: &mut f64, dur: f64) -> bool
         egui::pos2(rect.right(), cy + bar_h * 0.5),
     );
     painter.rect_filled(track_rect, 0.0, Color32::from_rgb(70, 70, 70));
+    // 先読みが届いているところまで
+    if dur > 0.0 && buffered > 0.0 {
+        let frac = (buffered / dur).clamp(0.0, 1.0) as f32;
+        let end = egui::pos2(rect.left() + rect.width() * frac, track_rect.max.y);
+        painter.rect_filled(egui::Rect::from_min_max(track_rect.min, end), 0.0, BUFFERED_GRAY);
+    }
 
     if resp.hovered() {
         if let Some(hover_pos) = resp.hover_pos() {
@@ -1080,7 +1088,7 @@ pub fn render_seek_bar(ui: &mut Ui, width: f32, pos: &mut f64, dur: f64) -> bool
                 track_rect.min,
                 egui::pos2(hover_x, track_rect.max.y),
             );
-            painter.rect_filled(hover_rect, 0.0, Color32::from_rgb(130, 130, 130));
+            painter.rect_filled(hover_rect, 0.0, Color32::from_rgb(195, 195, 195));
             let hover_frac = ((hover_x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
             let hover_secs = (hover_frac * dur).max(0.0) as u64;
             resp.clone().on_hover_text(format_duration(hover_secs));
