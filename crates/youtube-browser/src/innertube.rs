@@ -1111,6 +1111,21 @@ fn collect_videos(
     }
 }
 
+/// 一覧の1件に付いているチャンネルのアイコン。形式ごとに置き場所が違う。
+fn tile_avatar(item: &Value) -> String {
+    const PATHS: [&str; 3] = [
+        "/metadata/lockupMetadataViewModel/image/decoratedAvatarViewModel/avatar/avatarViewModel/image/sources/0/url",
+        // 共同投稿は、先頭のチャンネルのもの
+        "/metadata/lockupMetadataViewModel/image/avatarStackViewModel/avatars/0/avatarViewModel/image/sources/0/url",
+        "/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail/thumbnails/0/url",
+    ];
+    PATHS
+        .iter()
+        .find_map(|p| item.pointer(p).and_then(Value::as_str))
+        .map(|u| if u.starts_with("//") { format!("https:{u}") } else { u.to_string() })
+        .unwrap_or_default()
+}
+
 fn parse_classic_video_renderer(vr: &Value, context_tag: &str) -> Option<VideoSummary> {
     let video_id = vr.get("videoId")?.as_str()?.to_string();
     if video_id.is_empty() {
@@ -1178,6 +1193,7 @@ fn parse_classic_video_renderer(vr: &Value, context_tag: &str) -> Option<VideoSu
         channel,
         channel_id,
         channel_url,
+        channel_avatar_url: tile_avatar(vr),
         duration_secs,
         duration,
         thumbnail_url,
@@ -1302,6 +1318,7 @@ fn parse_lockup_view_model(lvm: &Value, context_tag: &str) -> Option<VideoSummar
         channel,
         channel_id,
         channel_url,
+        channel_avatar_url: tile_avatar(lvm),
         duration_secs,
         duration,
         thumbnail_url,
@@ -2152,6 +2169,21 @@ fn split_leading_timestamp(line: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tile_channel_icon_is_read_from_every_shape() {
+        let img = |u: &str| serde_json::json!({ "avatarViewModel": { "image": { "sources": [{ "url": u }] } } });
+        let lockup = serde_json::json!({ "metadata": { "lockupMetadataViewModel": {
+            "image": { "decoratedAvatarViewModel": { "avatar": img("https://a/1") } } } } });
+        let collab = serde_json::json!({ "metadata": { "lockupMetadataViewModel": {
+            "image": { "avatarStackViewModel": { "avatars": [img("https://a/2"), img("https://a/3")] } } } } });
+        let classic = serde_json::json!({ "channelThumbnailSupportedRenderers": { "channelThumbnailWithLinkRenderer": {
+            "thumbnail": { "thumbnails": [{ "url": "//a/4" }] } } } });
+        assert_eq!(super::tile_avatar(&lockup), "https://a/1");
+        assert_eq!(super::tile_avatar(&collab), "https://a/2");
+        assert_eq!(super::tile_avatar(&classic), "https://a/4");
+        assert_eq!(super::tile_avatar(&serde_json::json!({})), "");
+    }
+
     /// 実際の YouTube を読むだけの確認（手動: cargo test live_channel -- --ignored）
     #[test]
     #[ignore]

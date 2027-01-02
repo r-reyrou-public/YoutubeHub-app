@@ -62,6 +62,7 @@ pub fn parse(xml: &str, channel: &ChannelSummary, now: DateTime<Utc>) -> Vec<(Da
                     title: unescape(between(entry, "<title>", "</title>").unwrap_or_default()),
                     channel: channel.title.clone(),
                     channel_id: channel.channel_id.clone(),
+                    channel_avatar_url: channel.avatar_url.clone(),
                     thumbnail_url: format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
                     view_count_text: views.map(|v| format!("{v} 回視聴")).unwrap_or_default(),
                     published_text: ago(date, now),

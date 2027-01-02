@@ -90,6 +90,8 @@ pub enum UiAction {
     BackToList,
     /// よく見るカテゴリを左の並びに追加、または外す。
     ToggleNavCategory(String),
+    /// 再生中の動画のサムネイルを拡大して出す。
+    ShowThumbnail(String),
     FocusWatchTab,
     OpenUrlExternal(String),
     StartGoogleLogin,
@@ -128,6 +130,7 @@ pub fn render_video_card(
     in_watch_later: bool,
     width: f32,
     subscription: Option<Option<&str>>,
+    avatar_url: &str,
     actions: &mut Vec<UiAction>,
 ) {
     let inner_w = (width - 16.0).max(220.0);
@@ -246,15 +249,7 @@ pub fn render_video_card(
 
             // チャンネル名
             if !video.channel.is_empty() {
-                let ch_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("📺 {}", video.channel))
-                            .size(12.2)
-                            .color(Color32::from_rgb(200, 210, 225)),
-                    )
-                    .truncate()
-                    .sense(Sense::click()),
-                );
+                let ch_resp = channel_line(ui, thumbs, avatar_url, &video.channel, 12.2);
                 if !video.channel_id.is_empty() {
                     let ch_resp = ch_resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -449,6 +444,35 @@ fn video_context_menu(
     });
 }
 
+/// タイルに出すアイコン。一覧の情報に無ければ、登録チャンネルのものを使う。
+fn tile_avatar_url<'a>(video: &'a VideoSummary, subscriptions: Option<&'a [ChannelSummary]>) -> &'a str {
+    if !video.channel_avatar_url.is_empty() || video.channel_id.is_empty() {
+        return &video.channel_avatar_url;
+    }
+    subscriptions
+        .and_then(|list| list.iter().find(|c| c.channel_id == video.channel_id))
+        .map_or("", |c| c.avatar_url.as_str())
+}
+
+/// 丸いアイコンとチャンネル名の1行。どちらを押してもよい。
+fn channel_line(ui: &mut Ui, thumbs: &mut ThumbnailCache, avatar_url: &str, name: &str, size: f32) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let icon = (!avatar_url.is_empty()).then(|| thumbs.avatar(ui, avatar_url, size + 6.0));
+        let text = if icon.is_some() { name.to_string() } else { format!("📺 {name}") };
+        let label = ui.add(
+            egui::Label::new(RichText::new(text).size(size).color(Color32::from_rgb(200, 210, 225)))
+                .truncate()
+                .sense(Sense::click()),
+        );
+        match icon {
+            Some(icon) => icon | label,
+            None => label,
+        }
+    })
+    .inner
+}
+
 pub fn render_video_grid(
     ui: &mut Ui,
     videos: &[VideoSummary],
@@ -480,7 +504,8 @@ pub fn render_video_grid(
             for v in chunk {
                 let in_wl = watch_later_ids.contains(&v.video_id);
                 let subscription = subscriptions.and_then(|list| tile_subscription(list, &v.channel_id));
-                render_video_card(ui, v, thumbs, in_wl, card_w, subscription, actions);
+                let avatar = tile_avatar_url(v, subscriptions);
+                render_video_card(ui, v, thumbs, in_wl, card_w, subscription, avatar, actions);
             }
         });
         ui.add_space(10.0);
@@ -1236,6 +1261,26 @@ pub fn category_button(
     });
 }
 
+/// 余白なしの 16:9 のサムネイル。
+pub fn thumbnail_url_16x9(video_id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
+}
+
+/// タイトルの左に置く小さいサムネイル。押すと拡大する。
+fn title_thumbnail(ui: &mut Ui, thumbs: &mut ThumbnailCache, video_id: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(96.0, 54.0), Sense::click());
+    let visible = ui.is_rect_visible(rect);
+    if let Some(tex) = thumbs.get_or_request_visible(&thumbnail_url_16x9(video_id), visible) {
+        egui::Image::from_texture((tex.id(), rect.size()))
+            .corner_radius(CornerRadius::same(6))
+            .paint_at(ui, rect);
+    } else {
+        ui.painter().rect_filled(rect, 6.0, BG_CARD);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("クリックで拡大")
+}
+
 fn render_watch_metadata(
     ui: &mut Ui,
     thumbs: &mut ThumbnailCache,
@@ -1250,17 +1295,24 @@ fn render_watch_metadata(
     channel_pinned: Option<bool>,
     actions: &mut Vec<UiAction>,
 ) {
-    // 公開日はタイトルに続けて小さく出す。長いタイトルは折り返し、その後ろに付く
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(&d.title)
-                .size(19.0)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        if !d.published_text.is_empty() {
-            ui.label(RichText::new(&d.published_text).size(11.5).color(TEXT_SECONDARY));
+    ui.horizontal_top(|ui| {
+        if title_thumbnail(ui, thumbs, &d.video_id).clicked() {
+            actions.push(UiAction::ShowThumbnail(d.video_id.clone()));
         }
+        // 公開日はタイトルに続けて小さく出す。長いタイトルは折り返し、その後ろに付く
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&d.title)
+                        .size(19.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                if !d.published_text.is_empty() {
+                    ui.label(RichText::new(&d.published_text).size(11.5).color(TEXT_SECONDARY));
+                }
+            });
+        });
     });
     ui.add_space(6.0);
 
@@ -1644,15 +1696,7 @@ fn render_related_column(
                         handle_video_click(&tr, v, actions);
                         video_context_menu(&tr, v, in_wl, actions);
                         if !v.channel.is_empty() {
-                            let ch_r = ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("📺 {}", v.channel))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(200, 210, 225)),
-                                )
-                                .truncate()
-                                .sense(Sense::click()),
-                            );
+                            let ch_r = channel_line(ui, thumbs, &v.channel_avatar_url, &v.channel, 11.5);
                             if !v.channel_id.is_empty() && ch_r.clicked() {
                                 actions.push(UiAction::NavigateCurrent(NavTarget::Channel {
                                     channel_id: v.channel_id.clone(),

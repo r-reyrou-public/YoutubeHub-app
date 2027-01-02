@@ -91,6 +91,8 @@ pub struct VideoSummary {
     pub channel: String,
     pub channel_id: String,
     pub channel_url: String,
+    /// チャンネルのアイコン。一覧の情報に無ければ空。
+    pub channel_avatar_url: String,
     pub duration_secs: u64,
     pub duration: String,
     pub thumbnail_url: String,
@@ -138,6 +140,7 @@ impl From<&HistoryEntry> for VideoSummary {
             channel: h.channel.clone(),
             channel_id: h.channel_id.clone(),
             channel_url: h.channel_url.clone(),
+            channel_avatar_url: String::new(),
             duration_secs: h.duration_secs,
             duration: h.duration.clone(),
             thumbnail_url: h.thumbnail_url.clone(),

@@ -29,7 +29,9 @@ use crate::model::{
 use crate::mpv::{MpvPlayer, PlayerStatus};
 use crate::stream::{FastStreamResolver, ResolvedStream};
 use crate::ui::player_overlay::PlayerPrefs;
-use crate::ui::playback::{drops_queue, position_is_current, starts_now};
+use crate::ui::playback::{
+    choose_slot, drops_queue, plays_on_show, position_is_current, starts_now, Slot, SlotUse,
+};
 use crate::ui::category_editor::CategoryEditor;
 use crate::ui::connect::{
     ConnectEvent, ConnectState, ConnectStatus, SettingsTab, api_guide_tab, connect_tab, login_tab,
@@ -37,7 +39,7 @@ use crate::ui::connect::{
 use crate::webplaylist::WebPlaylists;
 use crate::bookmarks::{self, Library, Target};
 use crate::ui::sidepane::{LibraryEvent, TempEvent, TempSelection, library_tab, temp_tab};
-use crate::ui::views::bookmarked_ids_key;
+use crate::ui::views::{bookmarked_ids_key, thumbnail_url_16x9};
 use crate::ui::theme::{
     ACCENT_BLUE, BG_CARD, BG_HOVER, BG_PRIMARY, BG_SURFACE, BORDER_SUBTLE, TEXT_PRIMARY,
     TEXT_SECONDARY, YT_RED, setup_fonts_and_style,
@@ -144,6 +146,52 @@ enum BgEvent {
 }
 
 /// 再生の指示から映像が動き出すまでの計測。
+/// 同時に再生する2本目の枠。表示中のタブの側は本体の同じ名前の項目にあり、
+/// `swap_slots` で入れ替える。
+struct PlaySlot {
+    player: MpvPlayer,
+    player_status: PlayerStatus,
+    active_video_id: Option<String>,
+    active_watch_tab_id: Option<u64>,
+    stream_loading: bool,
+    stream_error: Option<String>,
+    last_player_error_seen: Option<String>,
+    resolved_stream: Option<ResolvedStream>,
+    current_quality: u32,
+    playback_queue: Vec<VideoSummary>,
+    playback_started_sent: bool,
+    play_timing: Option<PlayTiming>,
+    last_progress_saved_at: Instant,
+    last_watchtime_ping_at: Instant,
+    mini_player_pinned: bool,
+}
+
+impl PlaySlot {
+    fn new(player: MpvPlayer, quality: u32) -> Self {
+        Self {
+            player,
+            player_status: PlayerStatus::default(),
+            active_video_id: None,
+            active_watch_tab_id: None,
+            stream_loading: false,
+            stream_error: None,
+            last_player_error_seen: None,
+            resolved_stream: None,
+            current_quality: quality,
+            playback_queue: Vec::new(),
+            playback_started_sent: false,
+            play_timing: None,
+            last_progress_saved_at: Instant::now(),
+            last_watchtime_ping_at: Instant::now(),
+            mini_player_pinned: false,
+        }
+    }
+}
+
+fn slot_use<'a>(tab: Option<u64>, video: &'a Option<String>, status: &PlayerStatus, loading: bool) -> SlotUse<'a> {
+    SlotUse { tab, video: video.as_deref(), finished: status.ended_eof && !loading }
+}
+
 struct PlayTiming {
     clicked: Instant,
     /// 再生先が用意できるまで。None はまだ（先読み済みは 0 になる）。
@@ -371,6 +419,8 @@ pub struct YoutubeBrowserApp {
     unsubscribed: HashSet<String>,
     /// 登録解除の確認中（チャンネル ID, 名前, params）。
     confirm_unsubscribe: Option<(String, String, Option<String>)>,
+    /// サムネイルを拡大している動画の ID。
+    enlarged_thumbnail: Option<String>,
     category_editor: CategoryEditor,
 
     // Playback state (single mpv engine shared across tabs)
@@ -393,6 +443,12 @@ pub struct YoutubeBrowserApp {
     play_from_queue: bool,
     /// 裏で開いて、まだ再生していない動画のタブ。
     pending_tabs: HashSet<u64>,
+    /// 前のフレームで表示していたタブ。切り替えを見つける。
+    shown_tab_id: Option<u64>,
+    /// もう1本の再生枠。
+    back: PlaySlot,
+    /// 裏の枠の小窓で押した操作。枠を入れ替えて処理する。
+    back_actions: Vec<UiAction>,
     theater_mode: bool,
     /// 右の「関連動画」ペイン。起動時は閉じている。
     related_open: bool,
@@ -479,6 +535,7 @@ impl YoutubeBrowserApp {
             });
         }
         let player = MpvPlayer::new(cc);
+        let back_player = MpvPlayer::new(cc);
         player.set_volume((settings.default_volume * 100.0) as f64);
         player.set_speed(settings.default_speed);
         player.set_readahead(settings.readahead_secs, settings.readahead_batch);
@@ -498,6 +555,7 @@ impl YoutubeBrowserApp {
         let theater_mode = settings.theater_mode;
         let subtitles_on = settings.subtitles_on;
 
+        let quality = settings.preferred_quality_height;
         let mut app = Self {
             data_dir: data_dir.clone(),
             db,
@@ -549,6 +607,7 @@ impl YoutubeBrowserApp {
             ai_categorize_progress: (0, 0),
             editing_channel_category: None,
             confirm_unsubscribe: None,
+            enlarged_thumbnail: None,
             unsubscribed: HashSet::new(),
             category_editor: CategoryEditor::default(),
             stream_resolver,
@@ -567,6 +626,9 @@ impl YoutubeBrowserApp {
             playback_queue: Vec::new(),
             play_from_queue: false,
             pending_tabs: HashSet::new(),
+            shown_tab_id: None,
+            back: PlaySlot::new(back_player, quality),
+            back_actions: Vec::new(),
             mylists: crate::ui::mylists::MyLists::new(data_dir.join("playlists"), cc.egui_ctx.clone()),
             theater_mode,
             related_open: false,
@@ -1187,6 +1249,26 @@ impl YoutubeBrowserApp {
         start_secs: Option<f64>,
     ) {
         let from_queue = std::mem::take(&mut self.play_from_queue);
+        // 選んだリストは、枠を替えても一緒に移す。
+        let queued = from_queue.then(|| std::mem::take(&mut self.playback_queue));
+        let slot = choose_slot(
+            watch_tab_id,
+            &video_id,
+            slot_use(self.active_watch_tab_id, &self.active_video_id, &self.player_status, self.stream_loading),
+            slot_use(self.back.active_watch_tab_id, &self.back.active_video_id, &self.back.player_status, self.back.stream_loading),
+        );
+        match slot {
+            Slot::Front => {}
+            Slot::Back => self.swap_slots(),
+            Slot::Full => {
+                self.stop_all_playback();
+                self.show_toast("同時に再生できる動画は2つまでです。上限を超えたため、すべての再生を停止しました", true);
+                return;
+            }
+        }
+        if let Some(queue) = queued {
+            self.playback_queue = queue;
+        }
         self.save_current_position();
         let changed = self.active_video_id.as_deref() != Some(video_id.as_str());
         if drops_queue(changed, from_queue) {
@@ -1294,13 +1376,50 @@ impl YoutubeBrowserApp {
         self.mini_player_pinned = false;
     }
 
+    fn swap_slots(&mut self) {
+        use std::mem::swap;
+        swap(&mut self.player, &mut self.back.player);
+        swap(&mut self.player_status, &mut self.back.player_status);
+        swap(&mut self.active_video_id, &mut self.back.active_video_id);
+        swap(&mut self.active_watch_tab_id, &mut self.back.active_watch_tab_id);
+        swap(&mut self.stream_loading, &mut self.back.stream_loading);
+        swap(&mut self.stream_error, &mut self.back.stream_error);
+        swap(&mut self.last_player_error_seen, &mut self.back.last_player_error_seen);
+        swap(&mut self.resolved_stream, &mut self.back.resolved_stream);
+        swap(&mut self.current_quality, &mut self.back.current_quality);
+        swap(&mut self.playback_queue, &mut self.back.playback_queue);
+        swap(&mut self.playback_started_sent, &mut self.back.playback_started_sent);
+        swap(&mut self.play_timing, &mut self.back.play_timing);
+        swap(&mut self.last_progress_saved_at, &mut self.back.last_progress_saved_at);
+        swap(&mut self.last_watchtime_ping_at, &mut self.back.last_watchtime_ping_at);
+        swap(&mut self.mini_player_pinned, &mut self.back.mini_player_pinned);
+    }
+
+    fn stop_all_playback(&mut self) {
+        self.stop_playback();
+        self.swap_slots();
+        self.stop_playback();
+        self.swap_slots();
+    }
+
+    /// そのタブが使っている枠だけを止める。
+    fn stop_tab_playback(&mut self, tab_id: u64) {
+        if self.active_watch_tab_id == Some(tab_id) {
+            self.stop_playback();
+        } else if self.back.active_watch_tab_id == Some(tab_id) {
+            self.swap_slots();
+            self.stop_playback();
+            self.swap_slots();
+        }
+    }
+
     /// ホームや区分の新着一覧へ移ったら、ミニプレイヤーで流し続けずに止める。
     fn stop_playback_if_home(&mut self) {
         if matches!(
             self.tabs[self.active_tab_idx].current,
             NavTarget::Home { .. } | NavTarget::CategoryFeed { .. }
         ) {
-            self.stop_playback();
+            self.stop_tab_playback(self.tabs[self.active_tab_idx].id);
         }
     }
 
@@ -1317,15 +1436,8 @@ impl YoutubeBrowserApp {
 
     fn close_tab(&mut self, idx: usize) {
         if self.tabs.len() <= 1 {
-            if let Some(only) = self.tabs.first() {
-                if Some(only.id) == self.active_watch_tab_id {
-                    self.player.stop();
-                    self.active_video_id = None;
-                    self.active_watch_tab_id = None;
-                    self.resolved_stream = None;
-                    self.stream_loading = false;
-                    self.stream_error = None;
-                }
+            if let Some(id) = self.tabs.first().map(|t| t.id) {
+                self.stop_tab_playback(id);
             }
             self.load_tab_target(
                 0,
@@ -1338,14 +1450,7 @@ impl YoutubeBrowserApp {
             return;
         }
         let removed = self.tabs.remove(idx);
-        if Some(removed.id) == self.active_watch_tab_id {
-            self.player.stop();
-            self.active_video_id = None;
-            self.active_watch_tab_id = None;
-            self.resolved_stream = None;
-            self.stream_loading = false;
-            self.stream_error = None;
-        }
+        self.stop_tab_playback(removed.id);
         self.closed_tabs.push(removed);
         if self.closed_tabs.len() > 20 {
             self.closed_tabs.remove(0);
@@ -1825,22 +1930,28 @@ impl YoutubeBrowserApp {
                 } => {
                     self.stream_inflight.remove(&video_id);
                     let pending_start = self.pending_start_secs.remove(&video_id);
+                    if let Ok(stream) = &result {
+                        self.cache_resolved_stream(&video_id, stream.clone());
+                    }
+                    let back = self.back.active_video_id.as_deref() == Some(&video_id)
+                        && self.active_video_id.as_deref() != Some(&video_id);
+                    if back {
+                        self.swap_slots();
+                    }
                     let is_active = self.active_video_id.as_deref() == Some(&video_id)
                         && (self.stream_seq == seq || self.stream_loading);
-                    match result {
-                        Ok(stream) => {
-                            self.cache_resolved_stream(&video_id, stream.clone());
-                            if is_active {
-                                self.apply_resolved_stream(&video_id, stream, pending_start);
-                            }
-                        }
-                        Err(e) => {
-                            if is_active {
+                    if is_active {
+                        match result {
+                            Ok(stream) => self.apply_resolved_stream(&video_id, stream, pending_start),
+                            Err(e) => {
                                 self.stream_loading = false;
                                 self.stream_error = Some(e.clone());
                                 self.show_toast(e, true);
                             }
                         }
+                    }
+                    if back {
+                        self.swap_slots();
                     }
                 }
 
@@ -2084,7 +2195,28 @@ impl YoutubeBrowserApp {
         }
     }
 
-    fn tick_player_sync(&mut self, ctx: &egui::Context) {
+    fn is_playing(&self) -> bool {
+        self.active_video_id.is_some()
+            && self.player_status.loaded
+            && !self.player_status.paused
+            && !self.player_status.ended_eof
+    }
+
+    fn tick_players(&mut self, ctx: &egui::Context) {
+        self.tick_player_sync();
+        let mut playing = self.is_playing();
+        self.swap_slots();
+        self.tick_player_sync();
+        playing |= self.is_playing();
+        self.swap_slots();
+        self.sleep_inhibitor.set_active(playing);
+        if playing {
+            // 画面の描き直しが無くても、抑止を定期的にかけ直せるようにする
+            ctx.request_repaint_after(Duration::from_secs(30));
+        }
+    }
+
+    fn tick_player_sync(&mut self) {
         self.player_status = self.player.poll_status();
         if let Some(err) = self.player_status.last_error.clone() {
             if self.last_player_error_seen.as_deref() != Some(err.as_str()) {
@@ -2099,15 +2231,6 @@ impl YoutubeBrowserApp {
                     self.resolved_stream = None;
                 }
             }
-        }
-        let is_playing = self.active_video_id.is_some()
-            && self.player_status.loaded
-            && !self.player_status.paused
-            && !self.player_status.ended_eof;
-        self.sleep_inhibitor.set_active(is_playing);
-        if is_playing {
-            // 画面の描き直しが無くても、抑止を定期的にかけ直せるようにする
-            ctx.request_repaint_after(Duration::from_secs(30));
         }
         let Some(vid) = self.active_video_id.clone() else {
             return;
@@ -2228,17 +2351,21 @@ impl YoutubeBrowserApp {
         None
     }
 
-    /// 裏で開いた動画のタブを表示したら、そこで再生を始める。
+    /// 動画のタブを表示したら、そのタブの動画を再生する（裏で開いたタブは最初の再生、
+    /// 別の動画を再生したあとに戻ったタブは続きから）。
     fn start_shown_tab(&mut self) {
         let Some(tab) = self.tabs.get(self.active_tab_idx) else {
             return;
         };
         let tab_id = tab.id;
-        if !self.pending_tabs.remove(&tab_id) {
+        let changed = self.shown_tab_id.replace(tab_id) != Some(tab_id);
+        let pending = self.pending_tabs.remove(&tab_id);
+        if !plays_on_show(changed, pending, tab_id, self.active_watch_tab_id) {
             return;
         }
         if let NavTarget::Watch { video_id, start_secs } = tab.current.clone() {
-            self.start_video_playback(video_id, tab_id, start_secs);
+            // 戻ったタブは、URL の開始位置ではなく、見ていた位置から。
+            self.start_video_playback(video_id, tab_id, start_secs.filter(|_| pending));
         }
     }
 
@@ -2340,6 +2467,7 @@ impl YoutubeBrowserApp {
         // チャンネルを開いている（左の一覧で選んでいる）ときの Delete は登録解除。確認を挟む。
         let dialog_open = self.show_settings_modal
             || self.confirm_unsubscribe.is_some()
+            || self.enlarged_thumbnail.is_some()
             || self.editing_channel_category.is_some();
         if !typing && !dialog_open && ctx.input(|i| i.key_pressed(Key::Delete)) {
             // 一時保存で選んでいる間は、そちらを外す
@@ -2479,6 +2607,7 @@ impl YoutubeBrowserApp {
                     self.stop_playback_if_home();
                 }
             }
+            UiAction::ShowThumbnail(video_id) => self.enlarged_thumbnail = Some(video_id),
             UiAction::ToggleNavCategory(path) => {
                 let added = self.settings.toggle_nav_category(&path);
                 let name = category_name(&path);
@@ -2496,7 +2625,7 @@ impl YoutubeBrowserApp {
                 }
                 let list = self.tabs[self.active_tab_idx].back_to_list();
                 self.load_tab_target(self.active_tab_idx, list, false);
-                self.stop_playback();
+                self.stop_tab_playback(self.tabs[self.active_tab_idx].id);
             }
             UiAction::GoForward => {
                 if let Some(next) = self.tabs[self.active_tab_idx].go_forward() {
@@ -3017,6 +3146,11 @@ impl YoutubeBrowserApp {
                 self.player.set_speed(self.settings.default_speed);
                 self.player
                     .set_readahead(self.settings.readahead_secs, self.settings.readahead_batch);
+                let back = &self.back.player;
+                back.set_volume((self.settings.default_volume * 100.0) as f64);
+                back.set_speed(self.settings.default_speed);
+                back.set_readahead(self.settings.readahead_secs, self.settings.readahead_batch);
+                self.back.current_quality = self.settings.preferred_quality_height;
                 let save_res = lock_db(&self.db).save_settings(&self.settings);
                 match save_res {
                     Ok(()) => {
@@ -4811,8 +4945,17 @@ impl YoutubeBrowserApp {
         let on_watch_page = matches!(self.tabs[self.active_tab_idx].page, TabPage::Watch { .. });
         if let Some(vid) = active_vid_opt {
             if !on_watch_page || self.mini_player_pinned {
-                self.render_mini_player(ui.ctx(), &vid, actions);
+                self.render_mini_player(ui.ctx(), &vid, 0, actions);
             }
+        }
+        // 裏の枠は、いつも小窓に出す（見えないまま音だけ鳴らさない）。
+        if let Some(vid) = self.back.active_video_id.clone() {
+            let place = usize::from(self.active_video_id.is_some() && (!on_watch_page || self.mini_player_pinned));
+            let mut back_actions = Vec::new();
+            self.swap_slots();
+            self.render_mini_player(ui.ctx(), &vid, place, &mut back_actions);
+            self.swap_slots();
+            self.back_actions.append(&mut back_actions);
         }
     }
 
@@ -4852,6 +4995,8 @@ impl YoutubeBrowserApp {
         &mut self,
         ctx: &egui::Context,
         video_id: &str,
+        // 右から何番目の小窓か
+        place: usize,
         actions: &mut Vec<UiAction>,
     ) {
         let title = self
@@ -4864,9 +5009,9 @@ impl YoutubeBrowserApp {
         let screen = ctx.content_rect();
         let mini_w = 360.0;
         let mini_h = 202.0;
-        let pos = egui::pos2(screen.right() - mini_w - 20.0, screen.bottom() - mini_h - 68.0);
+        let pos = egui::pos2(screen.right() - (mini_w + 20.0) * (place + 1) as f32, screen.bottom() - mini_h - 68.0);
 
-        egui::Area::new(egui::Id::new("floating_mini_player"))
+        egui::Area::new(egui::Id::new(("floating_mini_player", place)))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -5385,6 +5530,20 @@ impl YoutubeBrowserApp {
         }
     }
 
+    fn render_enlarged_thumbnail(&mut self, ctx: &egui::Context) {
+        let Some(video_id) = self.enlarged_thumbnail.take() else {
+            return;
+        };
+        // 戻る操作などで別の画面になったら閉じる
+        let shown = matches!(
+            &self.tabs[self.active_tab_idx].page,
+            TabPage::Watch { video_id: shown, .. } if *shown == video_id
+        );
+        if shown && !thumbnail_dialog(ctx, &mut self.thumbs, &video_id) {
+            self.enlarged_thumbnail = Some(video_id);
+        }
+    }
+
     fn persist_settings(&mut self) {
         let saved = lock_db(&self.db).save_settings(&self.settings);
         if let Err(e) = saved {
@@ -5549,6 +5708,30 @@ fn toggle_star(
 
 /// 登録解除の確認。Some(true) は解除、Some(false) は取りやめ、None は開いたまま。
 /// 開くと「登録解除」が選ばれ、Tab でキャンセルと行き来し、Enter で決める。
+/// 拡大したサムネイル。画像か外側を押すか、Esc で閉じる。閉じるなら true。
+fn thumbnail_dialog(ctx: &egui::Context, thumbs: &mut ThumbnailCache, video_id: &str) -> bool {
+    let screen = ctx.content_rect().size();
+    let width = (screen.x * 0.8).min(screen.y * 0.8 * 16.0 / 9.0).min(1280.0);
+    let size = Vec2::new(width, width * 9.0 / 16.0);
+    let mut clicked = false;
+    let modal = egui::Modal::new(egui::Id::new("enlarged_thumbnail")).show(ctx, |ui| {
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        // 大きい画像が無い動画や、届くまでの間は、一覧と同じ小さい画像を引き伸ばす
+        let large = format!("https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg");
+        let texture = match thumbs.get_or_request(&large).map(|t| t.id()) {
+            Some(id) => Some(id),
+            None => thumbs
+                .get_or_request(&thumbnail_url_16x9(video_id))
+                .map(|t| t.id()),
+        };
+        if let Some(id) = texture {
+            egui::Image::from_texture((id, rect.size())).paint_at(ui, rect);
+        }
+        clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    });
+    clicked || modal.should_close()
+}
+
 fn unsubscribe_dialog(ctx: &egui::Context, title: &str) -> Option<bool> {
     let mut answer = None;
     let modal = egui::Modal::new(egui::Id::new("confirm_unsubscribe")).show(ctx, |ui| {
@@ -6023,7 +6206,7 @@ impl eframe::App for YoutubeBrowserApp {
         self.handle_ipc(&ctx);
         self.poll_bg_events(&ctx);
         self.keep_login_alive(&ctx);
-        self.tick_player_sync(&ctx);
+        self.tick_players(&ctx);
         self.update_suggestions_if_needed();
         self.handle_shortcuts(&ctx);
         self.handle_gestures(&ctx);
@@ -6106,10 +6289,19 @@ impl eframe::App for YoutubeBrowserApp {
         self.render_channel_category_modal(&ctx, &mut actions);
         self.show_category_editor(&ctx);
         self.render_unsubscribe_dialog(&ctx, &mut actions);
+        self.render_enlarged_thumbnail(&ctx);
         self.render_toast(&ctx);
 
         for a in actions {
             self.apply_action(a, &ctx);
+        }
+        let back_actions = std::mem::take(&mut self.back_actions);
+        if !back_actions.is_empty() {
+            self.swap_slots();
+            for a in back_actions {
+                self.apply_action(a, &ctx);
+            }
+            self.swap_slots();
         }
         self.start_shown_tab();
         if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) {
@@ -6133,6 +6325,9 @@ impl eframe::App for YoutubeBrowserApp {
         );
         save_window_bounds(&self.data_dir, self.window_bounds);
         let _ = lock_db(&self.db).save_settings(&self.settings);
+        self.player.shutdown(gl);
+        self.swap_slots();
+        self.save_current_position();
         self.player.shutdown(gl);
     }
 }
@@ -6335,6 +6530,43 @@ mod tests {
             }
         }
         answer
+    }
+
+    #[test]
+    fn enlarged_thumbnail_closes_on_click_or_escape() {
+        let ctx = egui::Context::default();
+        let mut thumbs = ThumbnailCache::new(ctx.clone());
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut closed = false;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1600.0, 900.0));
+            let input = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| closed = thumbnail_dialog(ui.ctx(), &mut thumbs, "x"));
+            out.textures_delta.clear();
+            closed
+        };
+        let at = egui::pos2(800.0, 450.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for _ in 0..3 {
+            assert!(!frame(Vec::new()));
+        }
+        // 画像を押すと閉じる
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![button(true)]);
+        assert!(frame(vec![button(false)]));
+        frame(Vec::new());
+        let escape = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(frame(vec![escape]));
     }
 
     #[test]
